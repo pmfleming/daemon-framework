@@ -24,8 +24,9 @@ impl JsonDbusClient {
     }
 
     pub async fn session(endpoint: DaemonEndpoint) -> Result<Self> {
-        // The bridge owns the 30s request deadline. zbus' default (25s)
-        // must not preempt it and erase timeout/outcome-unknown semantics.
+        // The bridge owns the 30s request deadline. zbus has no default
+        // method timeout; 60s is only a backstop, so it never preempts that
+        // deadline and erases timeout/outcome-unknown semantics.
         let connection = zbus::connection::Builder::session()
             .method_timeout(std::time::Duration::from_secs(60))
             .build()
