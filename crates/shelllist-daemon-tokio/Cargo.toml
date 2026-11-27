@@ -16,7 +16,7 @@ rustix = { version = "1", features = ["time", "fs", "process", "rand"] }
 shelllist-daemon-core = { version = "0.1.0", path = "../shelllist-daemon-core" }
 tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tracing = "0.1"
-zbus = { version = "5.18", features = ["tokio"] }
+zbus = { version = "6.5", default-features = false, features = ["tokio", "proxy", "service", "tracing"] }
 
 [lints]
 workspace = true

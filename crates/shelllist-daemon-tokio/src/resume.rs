@@ -177,7 +177,7 @@ async fn logind_events(sender: mpsc::Sender<SleepInput>) {
 }
 
 async fn logind_connection(sender: &mpsc::Sender<SleepInput>) -> anyhow::Result<()> {
-    let connection = zbus::connection::Builder::system()?
+    let connection = zbus::connection::Builder::system()
         .method_timeout(Duration::from_secs(3))
         .build()
         .await?;

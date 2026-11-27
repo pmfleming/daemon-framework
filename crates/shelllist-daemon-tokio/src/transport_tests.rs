@@ -58,7 +58,6 @@ impl Bus {
     }
     pub(crate) async fn connection(&self) -> zbus::Connection {
         zbus::connection::Builder::address(self.address.as_str())
-            .unwrap()
             .build()
             .await
             .unwrap()

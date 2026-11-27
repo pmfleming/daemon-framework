@@ -12,7 +12,7 @@ members = [
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/pmfleming/daemon-framework"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -173,7 +173,7 @@ fn parse(text: &str) -> Result<Snapshot> {
 // overlap calculation. Odd transforms rotate physical dimensions before scaling.
 fn monitor_box(m: &Monitor, direction: &str) -> [f64; 4] {
     let mut size = [m.width, m.height];
-    if m.transform % 2 != 0 {
+    if !m.transform.is_multiple_of(2) {
         size.swap(0, 1);
     }
     let [width, height] = size.map(|length| (length / m.scale).round());

@@ -1,6 +1,6 @@
 //! Bounded polkit checks against the verified unique D-Bus sender.
 use std::{collections::HashMap, time::Duration};
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 /// Authorize an action for a sender obtained from the incoming message header.
 /// Callers own action IDs, interaction policy, time budgets and domain errors.
@@ -22,7 +22,7 @@ pub async fn authorize_polkit(
     )
     .await
     .map_err(|error| zbus::fdo::Error::Failed(error.to_string()))?;
-    let subject_details = HashMap::from([("name", Value::from(sender.as_str()))]);
+    let subject_details = HashMap::from([("name", Variant::from(sender.as_str()))]);
     let subject = ("system-bus-name", subject_details);
     let details = HashMap::<&str, &str>::new();
     // A separate cancellation ID per request; never supplied as caller identity.
