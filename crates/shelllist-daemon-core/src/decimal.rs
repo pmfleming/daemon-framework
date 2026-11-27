@@ -20,9 +20,8 @@ pub fn fixed_decimal(value: f64, decimals: u8) -> Option<String> {
     let tie =
         (1..128).contains(&shift) && numerator & ((1_u128 << shift) - 1) == 1_u128 << (shift - 1);
     let rounded = if tie {
-        // A tie is positive and finite; advance one representable magnitude
-        // without requiring f64::next_up (the framework supports Rust 1.85).
-        f64::from_bits(magnitude.to_bits() + 1).copysign(value)
+        // A tie is positive and finite; advance one representable magnitude.
+        magnitude.next_up().copysign(value)
     } else {
         value + 0.0
     };

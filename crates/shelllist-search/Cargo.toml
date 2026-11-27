@@ -2,7 +2,7 @@
 name = "shelllist-search"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version.workspace = true
 license = "MIT"
 description = "Shared fuzzy result ranking for Shelllist daemons"
 repository = "https://github.com/pmfleming/daemon-framework"
