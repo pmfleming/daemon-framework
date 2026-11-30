@@ -130,11 +130,20 @@ impl LocalJsonlService for Service {
             Ok(p) => p,
             Err(e) => return decode(e),
         };
-        let id = format!("s-{}", NEXT_OWNER.fetch_add(1, Ordering::Relaxed));
-        self.resources
-            .lock()
-            .unwrap()
-            .insert(id.clone(), session.owner().into());
+        // "ends" models a subscription whose task finished on its own: the
+        // daemon forgets it. "pinned" models one the daemon refuses to cancel.
+        let prefix = match streams.first().map(String::as_str) {
+            Some("ends") => "ended",
+            Some("pinned") => "pinned",
+            _ => "s",
+        };
+        let id = format!("{prefix}-{}", NEXT_OWNER.fetch_add(1, Ordering::Relaxed));
+        if prefix != "ended" {
+            self.resources
+                .lock()
+                .unwrap()
+                .insert(id.clone(), session.owner().into());
+        }
         if streams == ["burst-preack"] {
             for revision in 1..=2 {
                 session
@@ -160,6 +169,12 @@ impl LocalJsonlService for Service {
             .boundary
             .cancel(Some(session.owner()), id)
             .map_err(anyhow::Error::msg)?;
+        if id.starts_with("ended-") {
+            return Ok(json!({"ok":false,"error":{"code":"request-not-found"}}));
+        }
+        if id.starts_with("pinned-") {
+            return Ok(json!({"ok":false,"error":{"code":"busy"}}));
+        }
         let mut resources = self.resources.lock().unwrap();
         let owned = resources
             .get(id)
@@ -391,6 +406,90 @@ async fn routes_early_events_release_and_connection_ownership() {
     drop(b);
     server.finish().await;
 }
+#[test]
+fn release_settles_only_absent_ids_beyond_successful_cancels() {
+    use crate::jsonl::release_settled;
+    assert!(release_settled(&json!({"ok":true})));
+    assert!(release_settled(&json!({"data":{"cancelled":"s-1"}})));
+    assert!(release_settled(
+        &json!({"ok":false,"error":{"code":"request-not-found","message":"gone"}})
+    ));
+    assert!(!release_settled(&json!({"ok":false})));
+    assert!(!release_settled(
+        &json!({"ok":false,"error":{"code":"busy"}})
+    ));
+}
+
+async fn subscribe_routed(
+    stream: &mut BufReader<UnixStream>,
+    id: &str,
+    streams: Value,
+    route: &shelllist_daemon_core::ClientRoute,
+) {
+    send(
+        stream,
+        json!({"op":"subscribe","id":id,"streams":streams,"route":route}),
+    )
+    .await;
+    let ack = next(stream).await;
+    assert_eq!(ack["id"], id);
+    assert!(ack["response"]["data"]["subscription"]["id"].is_string());
+    assert_eq!(next(stream).await["kind"], "event");
+}
+
+// Regression: Shelllist's Updates panel dropped the shared bar-daemon socket
+// when a consumer released a subscription whose task had already ended.
+#[tokio::test]
+async fn release_of_an_ended_subscription_keeps_the_session() {
+    let server = Running::start(JsonlSocketConfig::default()).await;
+    let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let route = client_route("view", 3, RouteKind::Subscription);
+    subscribe_routed(&mut client, "ended", json!(["ends"]), &route).await;
+    subscribe_routed(&mut client, "live", json!(["test.changed"]), &route).await;
+    send(&mut client,json!({"op":"release","id":"release","route":{"consumerId":"view","localId":"release","generation":3,"kind":"control"}})).await;
+    let released = next(&mut client).await;
+    assert_eq!(released["ok"], true, "{released}");
+    assert_eq!(released["response"]["released"], 2);
+    assert!(server.service.resources.lock().unwrap().is_empty());
+    // Same connection still serves, and the released IDs are no longer owned.
+    send(&mut client,json!({"op":"release","id":"again","route":{"consumerId":"view","localId":"again","generation":3,"kind":"control"}})).await;
+    assert_eq!(next(&mut client).await["response"]["released"], 0);
+    send(
+        &mut client,
+        json!({"op":"call","id":"echo","method":"echo","params":{"live":true}}),
+    )
+    .await;
+    assert_eq!(next(&mut client).await["response"]["live"], true);
+    assert_eq!(server.service.disconnects.load(Ordering::SeqCst), 0);
+    drop(client);
+    server.finish().await;
+}
+
+#[tokio::test]
+async fn release_refused_by_the_daemon_still_retires_the_session() {
+    let server = Running::start(JsonlSocketConfig::default()).await;
+    let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let route = client_route("view", 4, RouteKind::Subscription);
+    subscribe_routed(&mut client, "pinned", json!(["pinned"]), &route).await;
+    send(&mut client,json!({"op":"release","id":"release","route":{"consumerId":"view","localId":"release","generation":4,"kind":"control"}})).await;
+    // Ownership is uncertain, so owner loss must clean up: the server closes.
+    // The outcome-unknown reply races that close and may not be delivered.
+    within_seconds(3, async {
+        loop {
+            let mut line = String::new();
+            if client.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply["id"], "release", "{reply}");
+            assert_eq!(reply["outcome"], "outcome-unknown", "{reply}");
+        }
+    })
+    .await;
+    until(|| server.service.disconnects.load(Ordering::SeqCst) > 0).await;
+    server.finish().await;
+}
+
 #[tokio::test]
 async fn saturated_requests_leave_controls_available_and_shutdown_drains_accepted_work() {
     let server = Running::start(JsonlSocketConfig {
