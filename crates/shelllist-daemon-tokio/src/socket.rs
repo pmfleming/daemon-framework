@@ -1,7 +1,10 @@
 //! Same-user JSONL ingress. Domain dispatch and admission stay in the daemon.
 use crate::{
     CorrelationPolicy,
-    jsonl::{RequestSlots, cancellation_succeeded, input::Frames, parse_frame, response_command},
+    jsonl::{
+        RequestSlots, cancellation_succeeded, input::Frames, parse_frame, release_settled,
+        response_command,
+    },
     output_actor::{OutputCommand, OutputHandle, spawn_output_actor_with_writer},
 };
 use anyhow::{Context, Result, ensure};
@@ -86,7 +89,8 @@ impl SocketSession {
     pub fn try_emit(&self, stream: impl Into<String>, event: Value) -> Result<()> {
         ensure!(!self.is_closed(), "socket session closed");
         let result = self.output.try_event(stream.into(), event);
-        if result.is_err() {
+        if let Err(error) = &result {
+            tracing::warn!(owner = %self.owner, %error, "closing socket session: event queue saturated");
             self.close();
         }
         result
@@ -177,12 +181,15 @@ impl JsonlListener {
                     let (stream, _) = match accepted { Ok(pair) => pair, Err(error) => break Err(error.into()) };
                     // Check credentials before reading a byte, even in a private directory.
                     if stream.peer_cred().ok().map(|c| c.uid()) != Some(self.uid) { continue; }
-                    let Ok(permit) = capacity.clone().try_acquire_owned() else { continue; };
+                    let Ok(permit) = capacity.clone().try_acquire_owned() else {
+                        tracing::warn!(limit = config.max_connections, "rejecting socket connection: connection limit reached");
+                        continue;
+                    };
                     let (service, policy, config, stop) = (service.clone(), policy.clone(), config.clone(), stopping.subscribe());
                     connections.spawn(async move {
                         let _permit = permit;
                         if let Err(error) = connection(stream, service, policy, config, stop).await {
-                            tracing::debug!(%error, "JSONL socket disconnected");
+                            tracing::warn!(error = %format_args!("{error:#}"), "JSONL socket connection closed on error");
                         }
                     });
                 }
@@ -353,10 +360,19 @@ async fn execute_request<S: LocalJsonlService>(
         }
         result
     });
-    let command = match tokio::time::timeout(budget, &mut work).await {
-        Ok(Ok(Ok((value, cancelled)))) => response_command(id, Ok(value), cancelled, route),
-        _ => {
+    let outcome = match tokio::time::timeout(budget, &mut work).await {
+        Ok(Ok(Ok(reply))) => Ok(reply),
+        Ok(Ok(Err(error))) => Err(format!("{error:#}")),
+        Ok(Err(error)) => Err(format!("request task failed: {error}")),
+        Err(_) => Err(format!("no reply within {}ms", budget.as_millis())),
+    };
+    let command = match outcome {
+        Ok((value, cancelled)) => response_command(id, Ok(value), cancelled, route),
+        Err(reason) => {
             if control {
+                // Owner loss is the only cleanup that cannot itself fail, so an
+                // unknown control outcome retires the session. Say why.
+                tracing::warn!(request = %id, %reason, "closing socket session after a failed control request");
                 session.close();
             }
             OutputCommand::RequestError {
@@ -404,8 +420,8 @@ async fn dispatch<S: LocalJsonlService>(
             for id in ids {
                 let response = service.cancel(session, &id).await?;
                 ensure!(
-                    cancellation_succeeded(&response),
-                    "daemon rejected cancellation"
+                    release_settled(&response),
+                    "daemon rejected cancellation of {id}"
                 );
                 session.output.send(OutputCommand::Cancelled(id)).await?;
             }

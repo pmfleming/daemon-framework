@@ -348,7 +348,7 @@ async fn release_consumer(
         for id in ids {
             let response = dbus.get().await?.cancel_json(&id).await?;
             anyhow::ensure!(
-                cancellation_succeeded(&response),
+                release_settled(&response),
                 "daemon rejected cancellation of {id}"
             );
             output.send(OutputCommand::Cancelled(id)).await?;
@@ -423,6 +423,14 @@ pub(crate) fn response_command(
 
 pub(crate) fn cancellation_succeeded(response: &Value) -> bool {
     response.get("ok").and_then(Value::as_bool) != Some(false)
+}
+
+/// Release only has to leave nothing running. An ID the daemon no longer
+/// knows (its task already ended) is released, not a rejected cancellation;
+/// any other refusal still means the work may be live.
+pub(crate) fn release_settled(response: &Value) -> bool {
+    cancellation_succeeded(response)
+        || response.pointer("/error/code").and_then(Value::as_str) == Some("request-not-found")
 }
 
 fn spawn_event_forwarder(dbus: ReconnectingClient, output: OutputHandle) -> JoinHandle<()> {
