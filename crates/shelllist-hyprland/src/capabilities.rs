@@ -87,7 +87,7 @@ fn decode(reply: &str) -> Result<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Client, LUA_APIS, probe, supported_version};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::UnixListener,

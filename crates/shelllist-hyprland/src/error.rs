@@ -38,7 +38,7 @@ pub fn ack(reply: &str) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{IpcError, ack};
     #[test]
     fn acknowledgement_is_exact_and_errors_survive_context() {
         assert!(ack("  ok\n").is_ok());

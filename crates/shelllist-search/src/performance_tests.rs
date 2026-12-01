@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    FuzzyMatcher, PreparedCatalog, SearchItem, SkimMatcherV2, allowed_typos, rank, token_score,
+    words,
+};
 use std::{hint::black_box, time::Instant};
 
 // Frozen scoring reference before the length-bound optimization. Keep this in

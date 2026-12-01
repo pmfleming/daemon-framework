@@ -91,7 +91,7 @@ pub fn valid_request_id(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Close, Context, LaunchTarget, valid_request_id};
 
     #[test]
     fn malformed_intents_and_unknown_effect_fields_are_rejected() {

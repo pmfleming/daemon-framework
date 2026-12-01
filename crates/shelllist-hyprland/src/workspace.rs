@@ -490,7 +490,11 @@ fn window_guard(address: &str, pid: u32, workspace: i64) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Client, PinnedState, Status, Window, WorkspaceRef, close_pinned, focus_window,
+        follow_window, guarded_move, parse_snapshot, pin_window, pinned_snapshot, pinned_state,
+        quote, release_prefix, release_window, replace_pinned, select_local,
+    };
 
     #[test]
     fn pinned_builders_guard_identity_ownership_and_focus_before_effects() {
