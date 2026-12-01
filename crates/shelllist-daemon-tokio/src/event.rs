@@ -1,8 +1,9 @@
 //! Transport-neutral event destination. Ownership/routing is selected at ingress,
 //! never inferred from event payloads or caller-supplied JSON.
-use crate::SocketSession;
-use anyhow::Result;
+use crate::{EventCorrelation, SocketSession};
+use anyhow::{Context, Result};
 use serde_json::Value;
+use shelllist_daemon_core::wire::SharedEvent;
 use zbus::object_server::SignalEmitter;
 
 #[derive(Clone)]
@@ -41,6 +42,26 @@ impl EventEmitter<'_> {
                 .emit(interface, "Event", &(stream, event.to_string()))
                 .await?),
             Self::Socket(session) => session.emit(stream, event).await,
+        }
+    }
+    /// Emit an envelope whose data was encoded once for every subscriber of
+    /// a publication. A socket splices that text into its line without
+    /// parsing it and correlates it as `correlation` says; D-Bus sends the
+    /// envelope text, exactly as `emit` would have.
+    pub async fn emit_shared(
+        &self,
+        interface: &str,
+        event: SharedEvent,
+        correlation: EventCorrelation,
+    ) -> Result<()> {
+        match self {
+            Self::Dbus(emitter) => {
+                let text = serde_json::to_string(&event).context("encode daemon event")?;
+                Ok(emitter
+                    .emit(interface, "Event", &(event.stream(), text))
+                    .await?)
+            }
+            Self::Socket(session) => session.emit_shared(event, correlation).await,
         }
     }
     /// For existing synchronous producers: D-Bus retains its blocking emission;

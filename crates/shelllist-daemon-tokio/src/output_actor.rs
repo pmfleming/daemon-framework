@@ -10,8 +10,9 @@ use tokio::task::JoinHandle;
 use tokio::time::{Duration, Instant};
 
 use shelllist_daemon_core::{
-    ClientRoute, addressed_message, event_message, protocol_error_message, response_error_message,
-    response_message, shutdown_message, transport_error_message,
+    ClientRoute, RouteKind, addressed_message, event_message, protocol_error_message,
+    response_error_message, response_message, shutdown_message, transport_error_message,
+    wire::SharedEvent,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,29 @@ pub trait CorrelationPolicy: Send + Sync + 'static {
 
     fn is_terminal(&self, _stream: &str, _event: &Value) -> bool {
         false
+    }
+}
+
+/// Correlation of an event whose data is already encoded, stated by its
+/// producer in place of `CorrelationPolicy::event_id`/`is_terminal`, which
+/// would have to parse it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EventCorrelation {
+    /// The subscription or operation the event belongs to. The event waits
+    /// for that ID's reply, and is dropped once the ID was cancelled or ended.
+    pub id: Option<String>,
+    /// The event ends `id`: nothing after it is delivered for that ID.
+    pub terminal: bool,
+}
+
+impl EventCorrelation {
+    /// Tracked by the envelope's subscription, like `BasicCorrelation`.
+    #[must_use]
+    pub fn subscription(event: &SharedEvent) -> Self {
+        Self {
+            id: event.subscription_id().map(str::to_owned),
+            terminal: false,
+        }
     }
 }
 
@@ -129,6 +153,12 @@ pub(crate) enum OutputCommand {
         stream: String,
         event: Value,
     },
+    /// An event whose envelope data is encoded text, possibly shared with
+    /// other sessions; spliced into this session's line without parsing.
+    SharedEvent {
+        event: SharedEvent,
+        correlation: EventCorrelation,
+    },
     ProtocolError(String),
     TransportError(String),
     ResetCorrelation,
@@ -143,10 +173,16 @@ pub(crate) enum OutputCommand {
 /// older buffered events belong to replies that will never activate them.
 pub(crate) const DEFAULT_PENDING_EVENT_AGE: Duration = Duration::from_secs(120);
 
+/// An event as its producer handed it over.
+enum EventPayload {
+    Value(Value),
+    Shared { event: SharedEvent, terminal: bool },
+}
+
 struct PendingEvent {
     id: String,
     stream: String,
-    event: Value,
+    event: EventPayload,
     buffered: Instant,
 }
 
@@ -162,7 +198,10 @@ impl OutputHandle {
     }
 
     pub(crate) async fn send(&self, command: OutputCommand) -> Result<()> {
-        let sender = if matches!(command, OutputCommand::Event { .. }) {
+        let sender = if matches!(
+            command,
+            OutputCommand::Event { .. } | OutputCommand::SharedEvent { .. }
+        ) {
             &self.event_sender
         } else {
             &self.priority_sender
@@ -230,7 +269,7 @@ impl<P: CorrelationPolicy> OutputState<P> {
         &mut self,
         tracked: Option<TrackedId>,
         route: Option<ClientRoute>,
-    ) -> VecDeque<(String, String, Value)> {
+    ) -> VecDeque<(String, String, EventPayload)> {
         let Some(tracked) = tracked else {
             return VecDeque::new();
         };
@@ -246,23 +285,25 @@ impl<P: CorrelationPolicy> OutputState<P> {
         pending
     }
 
+    /// The encoded line to write now, if the event is neither held for its
+    /// reply nor suppressed.
     fn accept_event(
         &mut self,
         id: Option<String>,
         stream: String,
-        event: Value,
-    ) -> Result<Option<Value>> {
+        event: EventPayload,
+    ) -> Result<Option<Vec<u8>>> {
         Ok(match id {
             Some(id) if self.suppressed_ids.contains(&id) => None,
             Some(id) if !self.active_ids.contains_key(&id) => {
                 self.buffer(id, stream, event)?;
                 None
             }
-            id => Some(self.event_message(&stream, event, id)),
+            id => Some(self.event_message(&stream, event, id)?),
         })
     }
 
-    fn buffer(&mut self, id: String, stream: String, event: Value) -> Result<()> {
+    fn buffer(&mut self, id: String, stream: String, event: EventPayload) -> Result<()> {
         let now = Instant::now();
         self.evict_orphans(now);
         // A lost initial baseline or final operation event may have no later
@@ -313,7 +354,7 @@ impl<P: CorrelationPolicy> OutputState<P> {
         }
     }
 
-    fn take_pending(&mut self, id: &str) -> VecDeque<(String, String, Value)> {
+    fn take_pending(&mut self, id: &str) -> VecDeque<(String, String, EventPayload)> {
         let (matching, retained): (VecDeque<_>, _) = std::mem::take(&mut self.pending_events)
             .into_iter()
             .partition(|pending| pending.id == id);
@@ -360,18 +401,46 @@ impl<P: CorrelationPolicy> OutputState<P> {
             .collect()
     }
 
-    fn event_message(&mut self, stream: &str, event: Value, id: Option<String>) -> Value {
-        let terminal = id.filter(|_| self.policy.is_terminal(stream, &event));
-        // Subscription ownership is independent of domain operation correlation.
-        let route = event
-            .get("subscription_id")
-            .and_then(Value::as_str)
-            .and_then(|id| self.active_ids.get(id)?.as_ref());
-        let message = addressed_message(event_message(stream, event), route);
-        if let Some(id) = terminal {
-            self.cancelled(id);
+    fn event_message(
+        &mut self,
+        stream: &str,
+        event: EventPayload,
+        id: Option<String>,
+    ) -> Result<Vec<u8>> {
+        let mut bytes = match event {
+            EventPayload::Value(event) => {
+                let terminal = id.filter(|_| self.policy.is_terminal(stream, &event));
+                // Subscription ownership is independent of domain operation correlation.
+                let route = event
+                    .get("subscription_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| self.active_ids.get(id)?.as_ref());
+                let message = addressed_message(event_message(stream, event), route);
+                if let Some(id) = terminal {
+                    self.cancelled(id);
+                }
+                serde_json::to_vec(&message)
+            }
+            EventPayload::Shared { event, terminal } => {
+                let terminal = id.filter(|_| terminal);
+                let route = event
+                    .subscription_id()
+                    .and_then(|id| self.active_ids.get(id)?.as_ref());
+                let line = serde_json::to_vec(&SharedEventLine {
+                    event: &event,
+                    kind: "event",
+                    route: route.map(SortedRoute),
+                    stream,
+                });
+                if let Some(id) = terminal {
+                    self.cancelled(id);
+                }
+                line
+            }
         }
-        message
+        .context("serialize daemon JSON line")?;
+        bytes.push(b'\n');
+        Ok(bytes)
     }
 
     fn reset_correlation(&mut self) {
@@ -475,15 +544,13 @@ where
         }
         OutputCommand::Event { stream, event } => {
             let id = state.policy.event_id(&stream, &event);
-            match state.accept_event(id, stream, event) {
-                Ok(message) => message,
-                Err(error) => {
-                    // The retained stdio bridge must also notify an idle
-                    // frontend immediately, not wait for another request.
-                    emit_line(writer, &transport_error_message(format!("{error:#}"))).await?;
-                    return Err(error);
-                }
-            }
+            return accept_event(writer, state, id, stream, EventPayload::Value(event)).await;
+        }
+        OutputCommand::SharedEvent { event, correlation } => {
+            let EventCorrelation { id, terminal } = correlation;
+            let stream = event.stream().to_owned();
+            let event = EventPayload::Shared { event, terminal };
+            return accept_event(writer, state, id, stream, event).await;
         }
         OutputCommand::ProtocolError(error) => Some(protocol_error_message(error)),
         OutputCommand::TransportError(error) => Some(transport_error_message(error)),
@@ -505,6 +572,56 @@ where
         emit_line(writer, &message).await?;
     }
     Ok(())
+}
+
+async fn accept_event<P, W>(
+    writer: &mut W,
+    state: &mut OutputState<P>,
+    id: Option<String>,
+    stream: String,
+    event: EventPayload,
+) -> Result<()>
+where
+    P: CorrelationPolicy,
+    W: AsyncWrite + Unpin,
+{
+    match state.accept_event(id, stream, event) {
+        Ok(Some(line)) => write_record(writer, &line).await,
+        Ok(None) => Ok(()),
+        Err(error) => {
+            // The retained stdio bridge must also notify an idle
+            // frontend immediately, not wait for another request.
+            emit_line(writer, &transport_error_message(format!("{error:#}"))).await?;
+            Err(error)
+        }
+    }
+}
+
+/// Same record as `addressed_message(event_message(..))` writes for a value
+/// event: keys sorted, as a value tree writes them.
+#[derive(Serialize)]
+struct SharedEventLine<'a> {
+    event: &'a SharedEvent,
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<SortedRoute<'a>>,
+    stream: &'a str,
+}
+
+/// A route with the key order `json!(route)` produces.
+struct SortedRoute<'a>(&'a ClientRoute);
+
+impl Serialize for SortedRoute<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let route = self.0;
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("consumerId", &route.consumer_id)?;
+        map.serialize_entry("generation", &route.generation)?;
+        map.serialize_entry::<_, RouteKind>("kind", &route.kind)?;
+        map.serialize_entry("localId", &route.local_id)?;
+        map.end()
+    }
 }
 
 async fn emit_response<P, W>(
@@ -533,8 +650,8 @@ where
     let pending = state.activate(tracked, route);
     emit_line(writer, &line).await?;
     for (id, stream, event) in pending {
-        if let Some(message) = state.accept_event(Some(id), stream, event)? {
-            emit_line(writer, &message).await?;
+        if let Some(line) = state.accept_event(Some(id), stream, event)? {
+            write_record(writer, &line).await?;
         }
     }
     Ok(())
@@ -577,8 +694,8 @@ where
     let pending = state.activate(tracked, route);
     write_record(writer, &bytes).await?;
     for (id, stream, event) in pending {
-        if let Some(message) = state.accept_event(Some(id), stream, event)? {
-            emit_line(writer, &message).await?;
+        if let Some(line) = state.accept_event(Some(id), stream, event)? {
+            write_record(writer, &line).await?;
         }
     }
     Ok(())
@@ -656,6 +773,10 @@ pub(crate) mod test_support {
 #[cfg(test)]
 #[path = "routing_tests.rs"]
 mod routing_tests;
+
+#[cfg(test)]
+#[path = "wire_golden_tests.rs"]
+mod wire_golden_tests;
 
 #[cfg(test)]
 mod tests {

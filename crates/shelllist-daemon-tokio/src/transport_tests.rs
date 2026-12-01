@@ -144,6 +144,48 @@ async fn shared_emission_preserves_wire_shape_and_directed_delivery() {
             "protocol": "test-api", "version": 2, "stream": "test.changed", "event": "changed", "subscription_id": "sub-1", "data": { "revision": 7 }
         })
     );
+    // A shared envelope sends the same signal text as its value event.
+    let data = json!({ "revision": 8, "label": "é \"q\"" });
+    let value = shelllist_daemon_core::wire::Event::new(
+        ApiIdentity::new("test-api", 2),
+        "test.changed",
+        "changed",
+        Correlation::Subscription("sub-1"),
+        data.clone(),
+    )
+    .into_value()
+    .unwrap();
+    let event = shelllist_daemon_core::wire::SharedEvent::new(
+        ApiIdentity::new("test-api", 2),
+        "test.changed",
+        "changed",
+        Correlation::Subscription("sub-1"),
+        serde_json::value::RawValue::from_string(data.to_string())
+            .unwrap()
+            .into(),
+    );
+    let emitter = crate::EventEmitter::from(emitter);
+    emitter
+        .emit("org.shelllist.Test", "test.changed", value.clone())
+        .await
+        .unwrap();
+    emitter
+        .emit_shared(
+            "org.shelllist.Test",
+            event.clone(),
+            crate::EventCorrelation::subscription(&event),
+        )
+        .await
+        .unwrap();
+    let mut texts = Vec::new();
+    for _ in 0..2 {
+        let message = within_seconds(2, received.next()).await.unwrap();
+        let (stream, event): (String, String) = message.body().deserialize().unwrap();
+        assert_eq!(stream, "test.changed");
+        texts.push(event);
+    }
+    assert_eq!(texts[0], value.to_string());
+    assert_eq!(texts[1], texts[0]);
     assert!(
         tokio::time::timeout(Duration::from_millis(30), unrelated.next())
             .await

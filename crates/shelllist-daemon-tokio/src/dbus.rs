@@ -51,10 +51,15 @@ impl JsonDbusClient {
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let proxy = self.proxy().await?;
         let params_json = serde_json::to_string(&params).context("encode call parameters")?;
+        self.call_json(method, &params_json).await
+    }
+
+    /// `call` with parameters that already are JSON text.
+    pub async fn call_json(&self, method: &str, params_json: &str) -> Result<Value> {
+        let proxy = self.proxy().await?;
         let response: String = proxy
-            .call("Call", &(method, params_json.as_str()))
+            .call("Call", &(method, params_json))
             .await
             .with_context(|| format!("call {}", self.endpoint.executable))?;
         serde_json::from_str(&response).context("decode daemon call response")

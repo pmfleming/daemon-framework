@@ -52,6 +52,7 @@ struct Service {
     // While set, disconnect cleanup waits for `release_disconnect`.
     hang_disconnect: std::sync::atomic::AtomicBool,
     release_disconnect: Notify,
+    shared: Arc<serde_json::value::RawValue>,
 }
 impl Service {
     fn new() -> Arc<Self> {
@@ -70,6 +71,11 @@ impl Service {
             disconnects: AtomicU64::new(0),
             hang_disconnect: std::sync::atomic::AtomicBool::new(false),
             release_disconnect: Notify::new(),
+            shared: serde_json::value::RawValue::from_string(
+                json!({"z":"🦀 \"shared\"","a":[1,2]}).to_string(),
+            )
+            .unwrap()
+            .into(),
         })
     }
 }
@@ -77,27 +83,41 @@ fn decode(value: String) -> Result<Value> {
     Ok(serde_json::from_str(&value)?)
 }
 impl LocalJsonlService for Service {
-    async fn call_encoded(
+    async fn call(
         &self,
         session: &SocketSession,
         method: &str,
-        params: Value,
+        params: &serde_json::value::RawValue,
     ) -> Result<super::JsonPayload> {
         // "encoded-*" methods answer with JSON text, as daemons that encode
         // off-thread do; everything else takes the value path.
         let Some(echo) = method.strip_prefix("encoded-") else {
-            return self.call(session, method, params).await.map(Into::into);
+            return self.reply(session, method, params).await.map(Into::into);
         };
-        // `call` admits and encodes; hand its reply on as text.
-        let text = self.call(session, echo, params).await?.to_string();
-        Ok(super::JsonPayload::Encoded(
-            serde_json::value::RawValue::from_string(text)?,
-        ))
+        // `reply` admits and encodes; hand its reply on as text.
+        let text = self.reply(session, echo, params).await?.to_string();
+        super::JsonPayload::encoded(text)
     }
-    async fn call(&self, session: &SocketSession, method: &str, params: Value) -> Result<Value> {
+    async fn subscribe(&self, session: &SocketSession, streams: Vec<String>) -> Result<Value> {
+        self.subscribe_value(session, streams).await
+    }
+    async fn cancel(&self, session: &SocketSession, id: &str) -> Result<Value> {
+        self.cancel_value(session, id).await
+    }
+    async fn disconnected(&self, session: &SocketSession) {
+        self.disconnected_value(session).await;
+    }
+}
+impl Service {
+    async fn reply(
+        &self,
+        session: &SocketSession,
+        method: &str,
+        params: &serde_json::value::RawValue,
+    ) -> Result<Value> {
         let admitted = match self
             .boundary
-            .call(Some(session.owner()), method, &params.to_string())
+            .call(Some(session.owner()), method, params.get())
         {
             Ok(p) => p,
             Err(e) => return decode(e),
@@ -142,6 +162,7 @@ impl LocalJsonlService for Service {
         } else if method == "hold-op" {
             json!({"data":{"subscription":{"id":"op-late"}}})
         } else if method == "owned-status" {
+            let params: Value = serde_json::from_str(params.get())?;
             let owned = params["id"].as_str().is_some_and(|id| {
                 self.resources
                     .lock()
@@ -151,11 +172,15 @@ impl LocalJsonlService for Service {
             });
             json!({"owned": owned})
         } else {
-            params
+            serde_json::from_str(params.get())?
         };
         decode(admitted.encode(&value))
     }
-    async fn subscribe(&self, session: &SocketSession, streams: Vec<String>) -> Result<Value> {
+    async fn subscribe_value(
+        &self,
+        session: &SocketSession,
+        streams: Vec<String>,
+    ) -> Result<Value> {
         let admitted = match self.boundary.subscribe(Some(session.owner()), &streams) {
             Ok(p) => p,
             Err(e) => return decode(e),
@@ -186,15 +211,33 @@ impl LocalJsonlService for Service {
             self.entered.notify_one();
             self.release.notified().await;
         }
-        session
-            .emit(
+        if streams == ["shared"] {
+            // One encoding of the data, shared by every subscriber.
+            let event = shelllist_daemon_core::wire::SharedEvent::new(
+                shelllist_daemon_core::ApiIdentity::new("test", 1),
                 "test.changed",
-                json!({"subscription_id": id, "data": {"first": true}}),
-            )
-            .await?;
+                "subscribed",
+                shelllist_daemon_core::Correlation::Subscription(&id),
+                self.shared.clone(),
+            );
+            crate::EventEmitter::from(session.clone())
+                .emit_shared(
+                    "org.example.Test",
+                    event.clone(),
+                    crate::EventCorrelation::subscription(&event),
+                )
+                .await?;
+        } else {
+            session
+                .emit(
+                    "test.changed",
+                    json!({"subscription_id": id, "data": {"first": true}}),
+                )
+                .await?;
+        }
         decode(admitted.encode(&json!({"data":{"subscription":{"id":id}}})))
     }
-    async fn cancel(&self, session: &SocketSession, id: &str) -> Result<Value> {
+    async fn cancel_value(&self, session: &SocketSession, id: &str) -> Result<Value> {
         let _admitted = self
             .boundary
             .cancel(Some(session.owner()), id)
@@ -214,7 +257,7 @@ impl LocalJsonlService for Service {
         }
         Ok(json!({"ok":owned}))
     }
-    async fn disconnected(&self, session: &SocketSession) {
+    async fn disconnected_value(&self, session: &SocketSession) {
         if self.hang_disconnect.load(Ordering::SeqCst) {
             self.release_disconnect.notified().await;
         }
@@ -465,6 +508,55 @@ async fn encoded_replies_reach_the_wire_unchanged_and_still_correlate() {
     );
     assert_eq!(by_value["response"]["text"], "quote \" and 🦀");
     drop(client);
+    server.finish().await;
+}
+
+// Encoded events reach each session as the value event record would, with
+// that session's subscription and route, from one shared encoding.
+#[tokio::test]
+async fn shared_events_reach_every_session_from_one_encoding() {
+    let server = Running::start(JsonlSocketConfig::default()).await;
+    let mut lines = Vec::new();
+    let mut clients = Vec::new();
+    for consumer in ["a", "b"] {
+        let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+        let route = client_route(consumer, 1, RouteKind::Subscription);
+        send(
+            &mut client,
+            json!({"op":"subscribe","id":"sub","streams":["shared"],"route":route}),
+        )
+        .await;
+        let ack = next(&mut client).await;
+        let id = ack["response"]["data"]["subscription"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut line = String::new();
+        within_seconds(3, client.read_line(&mut line))
+            .await
+            .unwrap();
+        let mut expected = json!({
+            "kind": "event",
+            "stream": "test.changed",
+            "event": {"protocol":"test","version":1,"stream":"test.changed","event":"subscribed",
+                "subscription_id": id, "data": {"z":"🦀 \"shared\"","a":[1,2]}},
+        });
+        expected["route"] = json!(route);
+        assert_eq!(
+            line,
+            format!("{expected}\n"),
+            "the value record, byte for byte"
+        );
+        lines.push(line);
+        clients.push(client);
+    }
+    assert_ne!(
+        lines[0], lines[1],
+        "each session names its own subscription"
+    );
+    // Both sessions released their copies of the shared text.
+    until(|| Arc::strong_count(&server.service.shared) == 1).await;
+    drop(clients);
     server.finish().await;
 }
 

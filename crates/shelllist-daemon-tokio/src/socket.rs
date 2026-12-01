@@ -6,12 +6,13 @@ use crate::{
         RequestSlots, cancellation_succeeded, input::Frames, parse_frame, release_settled,
         response_command,
     },
-    output_actor::{OutputCommand, OutputHandle, spawn_output_actor_with_writer},
+    output_actor::{EventCorrelation, OutputCommand, OutputHandle, spawn_output_actor_with_writer},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json, value::RawValue};
 use shelllist_daemon_core::{
     ClientMessage, ClientRequest, DEFAULT_JSONL_REQUEST_BYTES, MAX_JSONL_REQUEST_BYTES,
+    wire::SharedEvent,
 };
 use std::{
     future::Future,
@@ -40,28 +41,19 @@ pub use path::JsonlListener;
 /// Teardown waits `JsonlSocketConfig::disconnect_timeout` for it, then frees
 /// the connection slot while the cleanup finishes detached.
 /// Do not use D-Bus owner monitoring for these non-D-Bus identities.
+///
+/// Daemons whose core already speaks the D-Bus string protocol implement
+/// [`TextJsonlService`] instead and serve it through [`TextService`].
 pub trait LocalJsonlService: Send + Sync + 'static {
+    /// `params` is the client's JSON text (`null` when absent), unparsed.
+    /// Return `JsonPayload::Encoded` when the reply already is JSON text; the
+    /// socket then writes it verbatim instead of encoding a value tree.
     fn call(
         &self,
         session: &SocketSession,
         method: &str,
-        params: Value,
-    ) -> impl Future<Output = Result<Value>> + Send;
-    /// Override when the daemon already holds its reply as JSON text. The
-    /// socket then writes that text verbatim instead of parsing it into a
-    /// `Value` and encoding it again on the connection's output task.
-    fn call_encoded(
-        &self,
-        session: &SocketSession,
-        method: &str,
-        params: Value,
-    ) -> impl Future<Output = Result<JsonPayload>> + Send {
-        async move {
-            self.call(session, method, params)
-                .await
-                .map(JsonPayload::Value)
-        }
-    }
+        params: &RawValue,
+    ) -> impl Future<Output = Result<JsonPayload>> + Send;
     fn subscribe(
         &self,
         session: &SocketSession,
@@ -81,9 +73,72 @@ pub enum JsonPayload {
     Encoded(Box<RawValue>),
 }
 
+impl JsonPayload {
+    /// Reply text a daemon already encoded. It is written into the reply line
+    /// verbatim, so it is checked to be one JSON value (a scan that builds no
+    /// value tree) rather than trusted to keep the line well-formed.
+    pub fn encoded(text: String) -> Result<Self> {
+        Ok(Self::Encoded(
+            RawValue::from_string(text).context("daemon reply is not one JSON value")?,
+        ))
+    }
+}
+
 impl From<Value> for JsonPayload {
     fn from(value: Value) -> Self {
         Self::Value(value)
+    }
+}
+
+/// The common daemon shape: a service core that speaks the D-Bus string
+/// protocol, taking `params_json` and answering with JSON text. Serve it
+/// through [`TextService`]: parameters arrive as the client sent them and
+/// call replies are written as the daemon encoded them, with no value tree in
+/// between. The contract of [`LocalJsonlService`] applies unchanged.
+pub trait TextJsonlService: Send + Sync + 'static {
+    fn call(
+        &self,
+        session: &SocketSession,
+        method: &str,
+        params_json: &str,
+    ) -> impl Future<Output = Result<String>> + Send;
+    fn subscribe(
+        &self,
+        session: &SocketSession,
+        streams: Vec<String>,
+    ) -> impl Future<Output = Result<String>> + Send;
+    fn cancel(
+        &self,
+        session: &SocketSession,
+        id: &str,
+    ) -> impl Future<Output = Result<String>> + Send;
+    fn disconnected(&self, session: &SocketSession) -> impl Future<Output = ()> + Send;
+}
+
+/// Serves a [`TextJsonlService`] on a socket.
+pub struct TextService<S>(pub S);
+
+impl<S: TextJsonlService> LocalJsonlService for TextService<S> {
+    async fn call(
+        &self,
+        session: &SocketSession,
+        method: &str,
+        params: &RawValue,
+    ) -> Result<JsonPayload> {
+        JsonPayload::encoded(self.0.call(session, method, params.get()).await?)
+    }
+    // Subscription and cancellation replies are small, and the socket reads
+    // them (subscription IDs, cancellation outcomes), so they become values.
+    async fn subscribe(&self, session: &SocketSession, streams: Vec<String>) -> Result<Value> {
+        let reply = self.0.subscribe(session, streams).await?;
+        serde_json::from_str(&reply).context("decode daemon subscription reply")
+    }
+    async fn cancel(&self, session: &SocketSession, id: &str) -> Result<Value> {
+        let reply = self.0.cancel(session, id).await?;
+        serde_json::from_str(&reply).context("decode daemon cancellation reply")
+    }
+    async fn disconnected(&self, session: &SocketSession) {
+        self.0.disconnected(session).await;
     }
 }
 
@@ -112,6 +167,19 @@ impl SocketSession {
                 stream: stream.into(),
                 event,
             })
+            .await
+    }
+    /// Write an event whose envelope data was encoded once and may be shared
+    /// by many sessions. The producer states its correlation; the event is
+    /// never parsed. Buffering, suppression and expiry match `emit`.
+    pub async fn emit_shared(
+        &self,
+        event: SharedEvent,
+        correlation: EventCorrelation,
+    ) -> Result<()> {
+        ensure!(!self.is_closed(), "socket session closed");
+        self.output
+            .send(OutputCommand::SharedEvent { event, correlation })
             .await
     }
     /// Synchronous producers must not block a runtime worker on backpressure.
@@ -660,7 +728,7 @@ async fn dispatch<S: LocalJsonlService>(
     ensure!(!session.is_closed(), "connection closed before dispatch");
     let value = match request {
         ClientRequest::Call { method, params, .. } => {
-            return Ok((service.call_encoded(session, &method, params).await?, None));
+            return Ok((service.call(session, &method, &params).await?, None));
         }
         ClientRequest::Subscribe { streams, .. } => service.subscribe(session, streams).await?,
         ClientRequest::Cancel { request_id, .. } => {

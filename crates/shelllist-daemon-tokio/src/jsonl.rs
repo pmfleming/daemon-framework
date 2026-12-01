@@ -295,7 +295,8 @@ async fn execute_request(
                     message: "daemon connection unavailable; request was not sent".into(),
                 };
             };
-            ordinary_call(id, route, REQUEST_TIMEOUT, client.call(&method, params)).await
+            let call = client.call_json(&method, params.get());
+            ordinary_call(id, route, REQUEST_TIMEOUT, call).await
         }
         ClientRequest::Subscribe { id, streams } => {
             // Readiness has not admitted a server subscription or effect.
