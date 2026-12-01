@@ -492,28 +492,7 @@ async fn connection<S: LocalJsonlService, P: CorrelationPolicy>(
                 let _ = session.output.active_ids().await; // ordered writer barrier
                 return Ok::<_, anyhow::Error>(());
             }
-            match admit(&slots, &abandoned, &message.request) {
-                Ok(permit) => {
-                    calls.spawn(execute_request(
-                        service.clone(),
-                        session.clone(),
-                        message,
-                        permit,
-                        limits.clone(),
-                    ));
-                }
-                Err(reason) => {
-                    session
-                        .output
-                        .send(OutputCommand::RequestError {
-                            id: request_id(&message.request).to_owned(),
-                            route: message.route,
-                            outcome: "rejected-before-dispatch",
-                            message: reason,
-                        })
-                        .await?
-                }
-            }
+            submit(&mut calls, &slots, &limits, &service, &session, message).await?;
             while calls.try_join_next().is_some() {}
         }
         Ok(())
@@ -535,6 +514,40 @@ async fn connection<S: LocalJsonlService, P: CorrelationPolicy>(
         let _ = output_task.await;
     }
     result
+}
+
+/// Spawn an admitted request, or reject it before dispatch.
+async fn submit<S: LocalJsonlService>(
+    calls: &mut JoinSet<()>,
+    slots: &RequestSlots,
+    limits: &RequestLimits,
+    service: &Arc<S>,
+    session: &SocketSession,
+    message: ClientMessage,
+) -> Result<()> {
+    match admit(slots, &limits.abandoned, &message.request) {
+        Ok(permit) => {
+            calls.spawn(execute_request(
+                service.clone(),
+                session.clone(),
+                message,
+                permit,
+                limits.clone(),
+            ));
+            Ok(())
+        }
+        Err(reason) => {
+            session
+                .output
+                .send(OutputCommand::RequestError {
+                    id: request_id(&message.request).to_owned(),
+                    route: message.route,
+                    outcome: "rejected-before-dispatch",
+                    message: reason,
+                })
+                .await
+        }
+    }
 }
 
 /// Per-connection request limits that every reply waiter needs.

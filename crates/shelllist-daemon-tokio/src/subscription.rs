@@ -125,28 +125,7 @@ impl OwnedTaskRegistry {
     }
 
     /// Registers before polling the worker. Cleans up on completion, panic,
-    /// cancellation, owner loss, monitor failure, or registry destruction.
-    pub fn spawn_for_owner(
-        &self,
-        id: String,
-        owner: Option<String>,
-        connection: &zbus::Connection,
-        events: impl Future<Output = ()> + Send + 'static,
-    ) -> Result<(), TaskAdmissionError> {
-        let monitor = self.owner_monitor(connection);
-        let watched_owner = owner.clone();
-        self.spawn_until(id, owner, async move {
-            match watched_owner {
-                Some(owner) => {
-                    if let Err(error) = monitor.wait(&owner).await {
-                        tracing::warn!(%owner, %error, "ending owned task because owner monitoring failed");
-                    }
-                }
-                None => std::future::pending().await,
-            }
-        }, events)
-    }
-
+    /// cancellation, `stop` (e.g. owner loss), or registry destruction.
     pub fn spawn_until(
         &self,
         id: String,

@@ -15,10 +15,3 @@ pub async fn write_bytes_atomic_async(
     .context("join atomic state write")?
     .context("write atomic state")
 }
-
-pub async fn read_bytes_bounded_async(path: PathBuf, max_bytes: u64) -> Result<Option<Vec<u8>>> {
-    tokio::task::spawn_blocking(move || shelllist_daemon_core::read_bytes_bounded(&path, max_bytes))
-        .await
-        .context("join bounded state read")?
-        .context("read bounded state")
-}

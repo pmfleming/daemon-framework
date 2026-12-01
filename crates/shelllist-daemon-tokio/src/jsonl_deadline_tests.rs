@@ -49,16 +49,19 @@ impl Service {
     ) -> String {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let lifetime = self.subscription_lifetime.lock().unwrap().take();
+        let owner = header.sender().unwrap().to_string();
+        let monitor = self.subscriptions.owner_monitor(connection);
+        let stop = {
+            let owner = owner.clone();
+            async move {
+                let _ = monitor.wait(&owner).await;
+            }
+        };
         self.subscriptions
-            .spawn_for_owner(
-                "late-sub".into(),
-                header.sender().map(ToString::to_string),
-                connection,
-                async move {
-                    let _lifetime = lifetime;
-                    std::future::pending::<()>().await;
-                },
-            )
+            .spawn_until("late-sub".into(), Some(owner), stop, async move {
+                let _lifetime = lifetime;
+                std::future::pending::<()>().await;
+            })
             .unwrap();
         if streams == ["overflow"] {
             let emitter = zbus::object_server::SignalEmitter::new(connection, "/test").unwrap();

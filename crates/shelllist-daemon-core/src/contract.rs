@@ -22,14 +22,6 @@ pub enum Sensitivity {
     Effect,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub enum StreamSemantics {
-    Snapshot,
-    Invalidation,
-    Transitions,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct MethodPolicy {
     pub execution: ExecutionMode,

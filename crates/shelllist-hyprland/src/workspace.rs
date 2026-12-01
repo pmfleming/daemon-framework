@@ -24,8 +24,6 @@ impl std::ops::Deref for Workspace {
     }
 }
 
-pub type WorkspaceId = WorkspaceRef;
-
 /// Workspace identity across numbered, named and special workspaces. Hyprland 0.57
 /// omits `id` for named and special workspaces; never interpret absence as workspace zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, Deserialize, Hash)]
@@ -106,7 +104,7 @@ pub struct Monitor {
     pub name: String,
     pub focused: bool,
     #[serde(rename = "activeWorkspace")]
-    pub active_workspace: WorkspaceId,
+    pub active_workspace: WorkspaceRef,
 }
 
 #[derive(Debug, Clone, Deserialize, Hash)]
