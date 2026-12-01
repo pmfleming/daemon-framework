@@ -307,3 +307,55 @@ async fn subscription_readiness_and_late_expiry_preserve_owner_cleanup() -> Resu
     assert!(within_seconds(2, released).await.is_err());
     output.finish().await
 }
+
+// A bridge call that timed out leaves its daemon operation running. Its events
+// carry an ID no reply will name; they must age out of the early-event buffer
+// instead of retiring the bridge and every subscription on it.
+#[tokio::test(start_paused = true)]
+async fn timed_out_bridge_operations_cannot_fill_the_early_event_buffer() -> Result<()> {
+    let mut output = Output::new();
+    let event = |event: serde_json::Value| OutputCommand::Event {
+        stream: "state".into(),
+        event,
+    };
+    let timed_out = ordinary_call(
+        "hung".into(),
+        None,
+        Duration::from_secs(30),
+        std::future::pending::<Result<serde_json::Value>>(),
+    )
+    .await;
+    output.handle.send(timed_out).await?;
+    assert_eq!(output.next().await?["outcome"], "outcome-unknown");
+    // An uncorrelated event is written once every earlier event was handled.
+    let barrier = async |output: &mut Output| -> Result<()> {
+        output.handle.send(event(json!({"barrier": true}))).await?;
+        assert_eq!(output.next().await?["event"]["barrier"], true);
+        Ok(())
+    };
+    for revision in 0..8 {
+        let orphan = json!({"subscription_id": "op-hung", "revision": revision});
+        output.handle.send(event(orphan)).await?;
+    }
+    barrier(&mut output).await?;
+    tokio::time::advance(crate::output_actor::DEFAULT_PENDING_EVENT_AGE).await;
+    // The buffer is full of orphans; a new subscription's early event still fits.
+    output
+        .handle
+        .send(event(json!({"subscription_id": "fresh"})))
+        .await?;
+    barrier(&mut output).await?;
+    output
+        .handle
+        .send(OutputCommand::Response {
+            id: "subscribe".into(),
+            result: Ok(json!({"data":{"subscription":{"id":"fresh"}}})),
+            cancelled_request_id: None,
+            route: None,
+        })
+        .await?;
+    assert_eq!(output.next().await?["id"], "subscribe");
+    assert_eq!(output.next().await?["event"]["subscription_id"], "fresh");
+    assert_eq!(output.handle.active_ids().await, ["fresh"]);
+    output.finish().await
+}

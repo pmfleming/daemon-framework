@@ -149,6 +149,8 @@ where
         config.correlation,
         OUTPUT_CAPACITY,
         config.pending_event_limit,
+        // Four request deadlines: an older early event has no reply coming.
+        crate::output_actor::DEFAULT_PENDING_EVENT_AGE,
         writer,
     );
     let _output_guard = AbortOnDrop(output_task.abort_handle());
@@ -582,6 +584,7 @@ mod tests {
             crate::BasicCorrelation,
             1,
             0,
+            crate::output_actor::DEFAULT_PENDING_EVENT_AGE,
             tokio::io::sink(),
         );
         output

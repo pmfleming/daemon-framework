@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod transport_tests;
 
+mod abandoned;
 mod blocking;
 mod dbus;
 pub use blocking::{BlockingLane, LaneError, LaneShutdown};

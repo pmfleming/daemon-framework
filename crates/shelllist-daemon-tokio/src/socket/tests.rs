@@ -49,6 +49,9 @@ struct Service {
     release: Notify,
     completed: Notify,
     disconnects: AtomicU64,
+    // While set, disconnect cleanup waits for `release_disconnect`.
+    hang_disconnect: std::sync::atomic::AtomicBool,
+    release_disconnect: Notify,
 }
 impl Service {
     fn new() -> Arc<Self> {
@@ -65,6 +68,8 @@ impl Service {
             release: Notify::new(),
             completed: Notify::new(),
             disconnects: AtomicU64::new(0),
+            hang_disconnect: std::sync::atomic::AtomicBool::new(false),
+            release_disconnect: Notify::new(),
         })
     }
 }
@@ -97,7 +102,13 @@ impl LocalJsonlService for Service {
             Ok(p) => p,
             Err(e) => return decode(e),
         };
-        if method == "hold" {
+        if method == "hold-op" {
+            // An operation reporting progress before its acknowledgement.
+            session
+                .emit("test.changed", json!({"subscription_id":"op-late"}))
+                .await?;
+        }
+        if method == "hold" || method == "hold-op" {
             self.entered.notify_one();
             self.release.notified().await;
             self.resources
@@ -128,6 +139,8 @@ impl LocalJsonlService for Service {
         }
         let value = if method == "large" {
             json!({"data": "🦀".repeat(2*1024*1024)})
+        } else if method == "hold-op" {
+            json!({"data":{"subscription":{"id":"op-late"}}})
         } else if method == "owned-status" {
             let owned = params["id"].as_str().is_some_and(|id| {
                 self.resources
@@ -202,6 +215,9 @@ impl LocalJsonlService for Service {
         Ok(json!({"ok":owned}))
     }
     async fn disconnected(&self, session: &SocketSession) {
+        if self.hang_disconnect.load(Ordering::SeqCst) {
+            self.release_disconnect.notified().await;
+        }
         self.resources
             .lock()
             .unwrap()
@@ -750,7 +766,13 @@ fn only_momentary_accept_errors_are_retried() {
 async fn admission_is_held_until_the_reply_is_queued() {
     use crate::output_actor::spawn_output_actor_with_writer;
     let (writer, mut reader) = tokio::io::duplex(1);
-    let (output, task) = spawn_output_actor_with_writer(BasicCorrelation, 1, 16, writer);
+    let (output, task) = spawn_output_actor_with_writer(
+        BasicCorrelation,
+        1,
+        16,
+        crate::output_actor::DEFAULT_PENDING_EVENT_AGE,
+        writer,
+    );
     let _task = crate::AbortOnDrop(task.abort_handle());
     let session = SocketSession {
         owner: "unix:test:1".into(),
@@ -769,7 +791,11 @@ async fn admission_is_held_until_the_reply_is_queued() {
             session.clone(),
             message,
             slots.clone().try_acquire_owned().unwrap(),
-            Duration::from_secs(5),
+            super::RequestLimits {
+                budget: Duration::from_secs(5),
+                disconnect_timeout: Duration::from_secs(5),
+                abandoned: crate::abandoned::AbandonedWork::new(1),
+            },
         ));
     }
     // The writer is stalled and the queue holds one record, so at least one
@@ -790,4 +816,207 @@ async fn admission_is_held_until_the_reply_is_queued() {
         "queued replies release admission"
     );
     drain.abort();
+}
+
+async fn call(stream: &mut BufReader<UnixStream>, id: &str, method: &str) -> Value {
+    send(
+        stream,
+        json!({"op":"call","id":id,"method":method,"params":{"live":true}}),
+    )
+    .await;
+    let reply = next(stream).await;
+    assert_eq!(reply["id"], id, "{reply}");
+    reply
+}
+fn abandoned_rejection(reply: &Value) -> bool {
+    reply["outcome"] == "rejected-before-dispatch"
+        && reply["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("still running without a reply"))
+}
+/// Polls until a call is dispatched again, i.e. abandoned work drained.
+async fn until_calls_dispatch(stream: &mut BufReader<UnixStream>) {
+    within_seconds(3, async {
+        while abandoned_rejection(&call(stream, "probe", "echo").await) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+#[test]
+fn abandoned_work_and_disconnect_limits_are_validated() {
+    assert!(JsonlSocketConfig::default().validate().is_ok());
+    for config in [
+        JsonlSocketConfig {
+            max_abandoned_requests: 0,
+            ..Default::default()
+        },
+        JsonlSocketConfig {
+            disconnect_timeout: Duration::ZERO,
+            ..Default::default()
+        },
+        JsonlSocketConfig {
+            pending_event_max_age: JsonlSocketConfig::default().request_timeout,
+            ..Default::default()
+        },
+    ] {
+        assert!(config.validate().is_err(), "{config:?}");
+    }
+}
+
+// A hung backend used to keep every timed-out or orphaned task alive while each
+// reconnect received fresh slots. Abandoned work is now bounded per listener.
+#[tokio::test(flavor = "current_thread")]
+async fn abandoned_calls_are_capped_across_reconnects_and_controls_stay_available() {
+    let (logs, _capture) = crate::abandoned::capture::Logs::start();
+    for detached_by in ["reply deadline", "connection closed"] {
+        let server = Running::start(JsonlSocketConfig {
+            request_timeout: if detached_by == "reply deadline" {
+                Duration::from_millis(30)
+            } else {
+                Duration::from_secs(30)
+            },
+            max_abandoned_requests: 1,
+            ..Default::default()
+        })
+        .await;
+        let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+        send(&mut a, json!({"op":"call","id":"hung","method":"hold"})).await;
+        within_seconds(3, server.service.entered.notified()).await;
+        if detached_by == "reply deadline" {
+            assert_eq!(next(&mut a).await["outcome"], "outcome-unknown");
+            let rejected = call(&mut a, "next", "echo").await;
+            assert!(abandoned_rejection(&rejected), "{rejected}");
+            // Cleanup controls keep their own lane and still dispatch.
+            send(
+                &mut a,
+                json!({"op":"cancel","id":"control","request_id":"none"}),
+            )
+            .await;
+            let control = next(&mut a).await;
+            assert_eq!(control["id"], "control");
+            assert_eq!(control["ok"], true, "{control}");
+        }
+        // Reconnecting does not reset the bound: the hung work outlives its owner.
+        drop(a);
+        let mut b = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+        within_seconds(3, async {
+            while !abandoned_rejection(&call(&mut b, "reconnected", "echo").await) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        server.service.release.notify_one();
+        within_seconds(3, server.service.completed.notified()).await;
+        until_calls_dispatch(&mut b).await;
+        assert_eq!(
+            call(&mut b, "after", "echo").await["response"]["live"],
+            true
+        );
+        assert_eq!(
+            logs.matching(&["work continues detached", "request=hung", detached_by])
+                .len(),
+            1,
+            "{detached_by}"
+        );
+        drop(b);
+        server.finish().await;
+    }
+    assert_eq!(
+        logs.matching(&["INFO", "completed after its reply", "operation=hold"])
+            .len(),
+        2
+    );
+}
+
+// Teardown used to await disconnected() without a deadline while holding the
+// connection slot, so one stuck cleanup could lock clients out.
+#[tokio::test(flavor = "current_thread")]
+async fn slow_disconnect_cleanup_releases_the_connection_slot() {
+    let (logs, _capture) = crate::abandoned::capture::Logs::start();
+    let server = Running::start(JsonlSocketConfig {
+        max_connections: 1,
+        disconnect_timeout: Duration::from_millis(50),
+        ..Default::default()
+    })
+    .await;
+    server.service.hang_disconnect.store(true, Ordering::SeqCst);
+    let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    assert_eq!(
+        call(&mut a, "first", "echo").await["response"]["live"],
+        true
+    );
+    drop(a);
+    // The single slot frees although cleanup is still running; until then the
+    // listener closes surplus connections without a reply.
+    let mut b = within_seconds(3, async {
+        loop {
+            let mut stream = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+            // A refused connection may already be closed: tolerate EPIPE.
+            let request = format!("{}\n", json!({"op":"call","id":"second","method":"echo"}));
+            let _ = stream.get_mut().write_all(request.as_bytes()).await;
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.unwrap_or(0) > 0 {
+                assert_eq!(
+                    serde_json::from_str::<Value>(&line).unwrap()["id"],
+                    "second"
+                );
+                break stream;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(server.service.disconnects.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        logs.matching(&["work continues detached", "disconnect cleanup deadline"])
+            .len(),
+        1
+    );
+    // The detached cleanup still finishes its owner-scoped work.
+    server
+        .service
+        .hang_disconnect
+        .store(false, Ordering::SeqCst);
+    server.service.release_disconnect.notify_waiters();
+    until(|| server.service.disconnects.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(call(&mut b, "third", "echo").await["id"], "third");
+    drop(b);
+    server.finish().await;
+}
+
+// A timed-out operation's early events used to stay buffered forever and the
+// next early event retired the whole session. Its late reply now releases them.
+#[tokio::test]
+async fn late_reply_of_abandoned_work_releases_its_early_events() {
+    let server = Running::start(JsonlSocketConfig {
+        request_timeout: Duration::from_millis(30),
+        pending_event_limit: 1,
+        max_abandoned_requests: 1,
+        ..Default::default()
+    })
+    .await;
+    let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    send(&mut a, json!({"op":"call","id":"op","method":"hold-op"})).await;
+    within_seconds(3, server.service.entered.notified()).await;
+    // Its early event fills the one-entry buffer; the reply never comes.
+    assert_eq!(next(&mut a).await["outcome"], "outcome-unknown");
+    server.service.release.notify_one();
+    until_calls_dispatch(&mut a).await;
+    // A new subscription's early event needs the buffer slot.
+    send(
+        &mut a,
+        json!({"op":"subscribe","id":"sub","streams":["test.changed"]}),
+    )
+    .await;
+    let ack = next(&mut a).await;
+    assert_eq!(ack["id"], "sub", "{ack}");
+    let id = ack["response"]["data"]["subscription"]["id"].clone();
+    let event = next(&mut a).await;
+    assert_eq!(event["kind"], "event", "{event}");
+    assert_eq!(event["event"]["subscription_id"], id);
+    assert_eq!(server.service.disconnects.load(Ordering::SeqCst), 0);
+    drop(a);
+    server.finish().await;
 }

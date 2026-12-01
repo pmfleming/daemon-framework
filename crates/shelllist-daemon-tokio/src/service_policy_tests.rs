@@ -204,3 +204,52 @@ async fn policy_bytes_and_two_owner_quotas_apply_before_execution() {
     drop(first);
     drained(&boundary).await;
 }
+
+// Detached effects used to vanish from view after their acknowledgement
+// deadline. They are now logged when the waiter gives up and when they end.
+#[tokio::test]
+async fn detached_effects_are_logged_at_detach_and_late_completion() {
+    let (logs, _capture) = crate::abandoned::capture::Logs::start();
+    let boundary = ServiceBoundary::with_limits(API, 2, 1, 1024, 1024);
+    let finish = Arc::new(Semaphore::new(0));
+    let admitted = boundary
+        .call_policy(Some(":1.7"), "mutate", "{}", policy(ExecutionMode::Effect))
+        .unwrap();
+    let gate = finish.clone();
+    let response = admitted
+        .run(async move {
+            gate.acquire().await.unwrap().forget();
+            json!({"ok":true})
+        })
+        .await;
+    assert_eq!(code(&response), "outcome-unknown");
+    let detached = logs.matching(&[
+        "WARN",
+        "work continues detached",
+        "operation=mutate",
+        "owner=:1.7",
+        "acknowledgement deadline",
+    ]);
+    assert_eq!(detached.len(), 1, "{detached:?}");
+    assert!(logs.matching(&["after its reply"]).is_empty());
+    finish.add_permits(1);
+    drained(&boundary).await;
+    // Capacity returns with the encoder; the completion record follows it.
+    let completed = &["INFO", "completed after its reply", "operation=mutate"];
+    within_seconds(2, async {
+        while logs.matching(completed).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert_eq!(logs.matching(completed).len(), 1);
+    // Reads are aborted with their waiter, never detached.
+    let read = boundary
+        .call_policy(Some(":1.7"), "read", "{}", policy(ExecutionMode::Read))
+        .unwrap();
+    assert_eq!(
+        code(&read.run(std::future::pending::<Value>()).await),
+        "outcome-unknown"
+    );
+    assert_eq!(logs.matching(&["work continues detached"]).len(), 1);
+}

@@ -1,11 +1,16 @@
 //! Direct-bus admission. Bridge framing is not a server-side safety boundary.
-use crate::task::AbortOnDrop;
+use crate::{
+    abandoned::{DetachOnDrop, WorkOutcome, WorkTicket, panic_message},
+    task::AbortOnDrop,
+};
+use futures::FutureExt;
 use serde::Serialize;
 use shelllist_daemon_core::{ApiError, ApiIdentity, ExecutionMode, MethodPolicy, error};
 use std::{
     collections::HashMap,
     future::Future,
     io::{self, Write},
+    panic::AssertUnwindSafe,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -70,7 +75,7 @@ impl ServiceBoundary {
             api: self.api,
             result_bytes: self.result_bytes,
             policy: None,
-            _quota: None,
+            quota: None,
             _permit: permit,
         })
     }
@@ -112,7 +117,7 @@ impl ServiceBoundary {
         }
         *usage.owners.entry(owner.into()).or_default() += 1;
         *usage.methods.entry(method.into()).or_default() += 1;
-        admitted._quota = Some(Quota {
+        admitted.quota = Some(Quota {
             usage: self.usage.clone(),
             owner: owner.into(),
             method: method.into(),
@@ -179,7 +184,7 @@ pub struct Admitted {
     api: ApiIdentity,
     result_bytes: usize,
     policy: Option<MethodPolicy>,
-    _quota: Option<Quota>,
+    quota: Option<Quota>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -208,26 +213,60 @@ impl Admitted {
             );
         };
         let api = self.api;
+        let (method, owner) = self.quota.as_ref().map_or(("unknown", "unknown"), |quota| {
+            (quota.method.as_str(), quota.owner.as_str())
+        });
+        // The shared calls lane already bounds detached work here: its permit
+        // moves with the job. The ticket makes such work visible in the log.
+        let ticket = WorkTicket::new("service call", method, "-", owner, None);
+        let work_ticket = ticket.clone();
         let mut task = tokio::spawn(async move {
-            let value = work.await;
+            let value = match AssertUnwindSafe(work).catch_unwind().await {
+                Ok(value) => value,
+                Err(payload) => {
+                    drop(
+                        work_ticket.finish(WorkOutcome::Panicked(panic_message(payload.as_ref()))),
+                    );
+                    std::panic::resume_unwind(payload)
+                }
+            };
             // Serialization can be megabytes of synchronous work. Keep it off
             // executor threads servicing input, cancellation and subscriptions.
             // Move admission with the job: timeout/waiter loss cannot release
             // capacity while a non-cancellable encoder is still running.
-            tokio::task::spawn_blocking(move || self.encode(&value))
-                .await
-                .unwrap_or_else(|_| reject(api, "outcome-unknown", "Result encoding failed; execution may have completed; do not replay mutations"))
+            let encoded = tokio::task::spawn_blocking(move || self.encode(&value)).await;
+            drop(work_ticket.finish(match &encoded {
+                Ok(_) => WorkOutcome::Succeeded,
+                Err(_) => WorkOutcome::Failed(&"result encoding failed"),
+            }));
+            encoded.unwrap_or_else(|_| {
+                reject(
+                    api,
+                    "outcome-unknown",
+                    "Result encoding failed; execution may have completed; do not replay mutations",
+                )
+            })
         });
-        let _cancel =
-            (policy.execution == ExecutionMode::Read).then(|| AbortOnDrop(task.abort_handle()));
-        match tokio::time::timeout(
-            Duration::from_millis(policy.ack_budget_ms.into()),
-            &mut task,
-        )
-        .await
-        {
-            Ok(Ok(response)) => response,
-            _ => reject(
+        // Reads are abandoned with their waiter; everything else runs on detached.
+        let detachable = policy.execution != ExecutionMode::Read;
+        let _cancel = (!detachable).then(|| AbortOnDrop(task.abort_handle()));
+        let _detach = detachable.then(|| DetachOnDrop {
+            ticket: ticket.clone(),
+            work: task.abort_handle(),
+            reason: "caller went away",
+        });
+        let budget = Duration::from_millis(policy.ack_budget_ms.into());
+        let outcome = match tokio::time::timeout(budget, &mut task).await {
+            Ok(result) => result.ok(),
+            // Finished between the deadline and detaching: its reply is ready.
+            Err(_) if detachable && !ticket.detach("acknowledgement deadline") => {
+                (&mut task).await.ok()
+            }
+            Err(_) => None,
+        };
+        match outcome {
+            Some(response) => response,
+            None => reject(
                 api,
                 "outcome-unknown",
                 "Acknowledgement unavailable; execution may have completed; do not replay mutations",

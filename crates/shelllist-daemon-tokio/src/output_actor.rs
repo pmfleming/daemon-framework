@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::{Duration, Instant};
 
 use shelllist_daemon_core::{
     ClientRoute, addressed_message, event_message, protocol_error_message, response_error_message,
@@ -132,6 +133,21 @@ pub(crate) enum OutputCommand {
     TransportError(String),
     ResetCorrelation,
     Shutdown(String),
+    /// The reply of work whose waiter already answered `outcome-unknown`.
+    /// Never written: it only names the ID whose early events are orphans.
+    Abandoned(crate::JsonPayload),
+}
+
+/// Upper bound for holding an event until its request's reply arrives. A
+/// reply comes within the request deadline or becomes `outcome-unknown`, so
+/// older buffered events belong to replies that will never activate them.
+pub(crate) const DEFAULT_PENDING_EVENT_AGE: Duration = Duration::from_secs(120);
+
+struct PendingEvent {
+    id: String,
+    stream: String,
+    event: Value,
+    buffered: Instant,
 }
 
 #[derive(Clone)]
@@ -185,10 +201,11 @@ struct OutputState<P> {
     // One entry per live operation/subscription; only subscriptions retain a route.
     // Ordinary request addresses live with their task/response, not this map.
     active_ids: HashMap<String, Option<ClientRoute>>,
-    pending_events: VecDeque<(String, String, Value)>,
+    pending_events: VecDeque<PendingEvent>,
     suppressed_ids: HashSet<String>,
     suppressed_order: VecDeque<String>,
     pending_limit: usize,
+    pending_max_age: Duration,
 }
 
 impl<P: CorrelationPolicy> OutputState<P> {
@@ -200,7 +217,13 @@ impl<P: CorrelationPolicy> OutputState<P> {
             suppressed_ids: HashSet::new(),
             suppressed_order: VecDeque::new(),
             pending_limit,
+            pending_max_age: DEFAULT_PENDING_EVENT_AGE,
         }
+    }
+
+    fn with_max_age(mut self, pending_max_age: Duration) -> Self {
+        self.pending_max_age = pending_max_age;
+        self
     }
 
     fn activate(
@@ -240,22 +263,65 @@ impl<P: CorrelationPolicy> OutputState<P> {
     }
 
     fn buffer(&mut self, id: String, stream: String, event: Value) -> Result<()> {
+        let now = Instant::now();
+        self.evict_orphans(now);
         // A lost initial baseline or final operation event may have no later
-        // revision to reveal the loss. Retire the transport, never silently evict.
+        // revision to reveal the loss. Retire the transport, never silently
+        // evict an event whose reply may still come.
         ensure!(
             self.pending_events.len() < self.pending_limit,
             "pre-acknowledgement event capacity exhausted; reconnect and reconcile state"
         );
-        self.pending_events.push_back((id, stream, event));
+        self.pending_events.push_back(PendingEvent {
+            id,
+            stream,
+            event,
+            buffered: now,
+        });
         Ok(())
     }
 
+    /// Events older than any reply that could still activate them were
+    /// emitted by work whose request already ended as `outcome-unknown`
+    /// (or whose reply named no ID). Drop them and suppress their ID, so a
+    /// detached operation cannot fill the buffer and retire the transport.
+    fn evict_orphans(&mut self, now: Instant) {
+        while let Some(oldest) = self.pending_events.front() {
+            let age = now.saturating_duration_since(oldest.buffered);
+            if age < self.pending_max_age {
+                return;
+            }
+            let (id, stream) = (oldest.id.clone(), oldest.stream.clone());
+            let before = self.pending_events.len();
+            self.cancelled(id.clone());
+            tracing::warn!(
+                id = %id,
+                %stream,
+                dropped = before - self.pending_events.len(),
+                age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX),
+                "dropping orphaned pre-acknowledgement events; their reply never arrived"
+            );
+        }
+    }
+
+    /// The late reply of abandoned work names the ID its early events carry.
+    fn abandoned(&mut self, tracked: Option<TrackedId>) {
+        // Another reply may already have activated the same ID; leave it.
+        if let Some(tracked) = tracked.filter(|tracked| !self.active_ids.contains_key(&tracked.id))
+        {
+            self.cancelled(tracked.id);
+        }
+    }
+
     fn take_pending(&mut self, id: &str) -> VecDeque<(String, String, Value)> {
-        let (matching, retained) = std::mem::take(&mut self.pending_events)
+        let (matching, retained): (VecDeque<_>, _) = std::mem::take(&mut self.pending_events)
             .into_iter()
-            .partition(|(event_id, _, _)| event_id == id);
+            .partition(|pending| pending.id == id);
         self.pending_events = retained;
         matching
+            .into_iter()
+            .map(|pending| (pending.id, pending.stream, pending.event))
+            .collect()
     }
 
     fn suppress(&mut self, id: String) {
@@ -272,8 +338,7 @@ impl<P: CorrelationPolicy> OutputState<P> {
 
     fn cancelled(&mut self, id: String) {
         self.active_ids.remove(&id);
-        self.pending_events
-            .retain(|(event_id, _, _)| event_id != &id);
+        self.pending_events.retain(|pending| pending.id != id);
         self.suppress(id);
     }
 
@@ -322,6 +387,7 @@ pub(crate) fn spawn_output_actor_with_writer<P, W>(
     policy: P,
     capacity: usize,
     pending_limit: usize,
+    pending_max_age: Duration,
     writer: W,
 ) -> (OutputHandle, JoinHandle<Result<()>>)
 where
@@ -338,7 +404,7 @@ where
         priority_receiver,
         event_receiver,
         writer,
-        OutputState::new(policy, pending_limit),
+        OutputState::new(policy, pending_limit).with_max_age(pending_max_age),
     ));
     (handle, task)
 }
@@ -426,6 +492,14 @@ where
             None
         }
         OutputCommand::Shutdown(id) => Some(shutdown_message(&id)),
+        OutputCommand::Abandoned(response) => {
+            let tracked = match &response {
+                crate::JsonPayload::Value(value) => state.policy.response_id(value),
+                crate::JsonPayload::Encoded(raw) => state.policy.encoded_response_id(raw),
+            };
+            state.abandoned(tracked);
+            None
+        }
     };
     if let Some(message) = message {
         emit_line(writer, &message).await?;
@@ -544,7 +618,13 @@ pub(crate) mod test_support {
     impl Output {
         pub fn new() -> Self {
             let (writer, reader) = duplex(8192);
-            let (handle, task) = spawn_output_actor_with_writer(BasicCorrelation, 8, 8, writer);
+            let (handle, task) = spawn_output_actor_with_writer(
+                BasicCorrelation,
+                8,
+                8,
+                super::DEFAULT_PENDING_EVENT_AGE,
+                writer,
+            );
             Self {
                 handle,
                 task,
@@ -584,7 +664,123 @@ mod tests {
     use tokio::io::{AsyncReadExt, duplex};
     use tokio::sync::mpsc;
 
-    use super::{BasicCorrelation, OutputCommand, OutputState, run_output_actor};
+    use super::{BasicCorrelation, OutputCommand, OutputState, emit_command, run_output_actor};
+    use std::time::Duration;
+
+    const AGE: Duration = Duration::from_secs(10);
+
+    fn early(id: &str, revision: u64) -> OutputCommand {
+        OutputCommand::Event {
+            stream: "state".into(),
+            event: json!({ "subscription_id": id, "revision": revision }),
+        }
+    }
+
+    fn acknowledged(id: &str) -> OutputCommand {
+        OutputCommand::Response {
+            id: format!("request-{id}"),
+            result: Ok(json!({ "data": { "subscription": { "id": id } } })),
+            cancelled_request_id: None,
+            route: None,
+        }
+    }
+
+    fn lines(bytes: &[u8]) -> Vec<Value> {
+        std::str::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    // Work that ended as outcome-unknown can keep emitting under an ID no reply
+    // will ever activate. Those events must age out, not retire the transport.
+    #[tokio::test(start_paused = true)]
+    async fn orphaned_early_events_age_out_instead_of_exhausting_the_buffer() -> Result<()> {
+        let mut state = OutputState::new(BasicCorrelation, 2).with_max_age(AGE);
+        let mut bytes = Vec::new();
+        for revision in 1..=2 {
+            emit_command(&mut bytes, &mut state, early("orphan", revision)).await?;
+        }
+        tokio::time::advance(AGE - Duration::from_millis(1)).await;
+        // Still young: the buffer is full and the bound is enforced as before.
+        assert!(
+            emit_command(&mut bytes, &mut state, early("fresh", 1))
+                .await
+                .is_err()
+        );
+        let mut state = OutputState::new(BasicCorrelation, 2).with_max_age(AGE);
+        let mut bytes = Vec::new();
+        for revision in 1..=2 {
+            emit_command(&mut bytes, &mut state, early("orphan", revision)).await?;
+        }
+        tokio::time::advance(AGE).await;
+        emit_command(&mut bytes, &mut state, early("fresh", 1)).await?;
+        // The orphan ID is suppressed: later events and even a late reply for
+        // it deliver nothing, since its earlier events are already lost.
+        emit_command(&mut bytes, &mut state, early("orphan", 3)).await?;
+        emit_command(&mut bytes, &mut state, acknowledged("orphan")).await?;
+        emit_command(&mut bytes, &mut state, acknowledged("fresh")).await?;
+        let lines = lines(&bytes);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0]["id"], "request-orphan");
+        assert_eq!(lines[1]["id"], "request-fresh");
+        assert_eq!(lines[2]["event"]["subscription_id"], "fresh");
+        assert_eq!(state.active_ids(), ["fresh"]);
+        Ok(())
+    }
+
+    // The buffer exists for replies still on their way: within the age limit
+    // every early event is delivered after its acknowledgement.
+    #[tokio::test(start_paused = true)]
+    async fn early_events_wait_for_a_slow_reply_within_the_age_limit() -> Result<()> {
+        let mut state = OutputState::new(BasicCorrelation, 4).with_max_age(AGE);
+        let mut bytes = Vec::new();
+        emit_command(&mut bytes, &mut state, early("slow", 1)).await?;
+        tokio::time::advance(AGE - Duration::from_millis(1)).await;
+        // Another buffer write runs the eviction check without touching it.
+        emit_command(&mut bytes, &mut state, early("slow", 2)).await?;
+        emit_command(&mut bytes, &mut state, acknowledged("slow")).await?;
+        let lines = lines(&bytes);
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines[0]["kind"], "response");
+        assert_eq!(lines[1]["event"]["revision"], 1);
+        assert_eq!(lines[2]["event"]["revision"], 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn late_reply_of_abandoned_work_releases_its_early_events() -> Result<()> {
+        let mut state = OutputState::new(BasicCorrelation, 2);
+        let mut bytes = Vec::new();
+        emit_command(&mut bytes, &mut state, early("late-op", 1)).await?;
+        emit_command(&mut bytes, &mut state, early("live", 1)).await?;
+        emit_command(&mut bytes, &mut state, acknowledged("live")).await?;
+        let abandoned = |id: &str| {
+            OutputCommand::Abandoned(crate::JsonPayload::Value(
+                json!({ "data": { "subscription": { "id": id } } }),
+            ))
+        };
+        emit_command(&mut bytes, &mut state, abandoned("late-op")).await?;
+        // An abandoned reply never overrides an ID another reply activated.
+        emit_command(&mut bytes, &mut state, abandoned("live")).await?;
+        // Freed capacity: two new early events fit; the late ID stays muted.
+        emit_command(&mut bytes, &mut state, early("late-op", 2)).await?;
+        emit_command(&mut bytes, &mut state, early("next", 1)).await?;
+        emit_command(&mut bytes, &mut state, early("next", 2)).await?;
+        emit_command(&mut bytes, &mut state, early("live", 2)).await?;
+        let lines = lines(&bytes);
+        assert_eq!(
+            lines.len(),
+            3,
+            "abandoned replies are never written: {lines:?}"
+        );
+        assert_eq!(lines[0]["kind"], "response");
+        assert_eq!(lines[1]["event"]["subscription_id"], "live");
+        assert_eq!(lines[2]["event"]["revision"], 2);
+        assert_eq!(state.active_ids(), ["live"]);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn responses_overtake_queued_events() -> Result<()> {
