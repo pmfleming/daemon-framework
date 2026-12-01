@@ -196,6 +196,7 @@ impl JsonlListener {
         let capacity = Arc::new(Semaphore::new(config.max_connections));
         let (stopping, _) = watch::channel(false);
         let mut connections = JoinSet::new();
+        let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
         tokio::pin!(shutdown);
         let result = loop {
             tokio::select! {
@@ -205,7 +206,25 @@ impl JsonlListener {
                     if let Err(error) = result { tracing::warn!(%error, "socket connection task failed"); }
                 }
                 accepted = self.listener.accept() => {
-                    let (stream, _) = match accepted { Ok(pair) => pair, Err(error) => break Err(error.into()) };
+                    let (stream, _) = match accepted {
+                        Ok(pair) => {
+                            accept_backoff = ACCEPT_BACKOFF_INITIAL;
+                            pair
+                        }
+                        // Running out of descriptors or memory is temporary; retiring
+                        // the listener would take the whole daemon down with it.
+                        Err(error) if transient_accept_error(&error) => {
+                            tracing::warn!(%error, backoff_ms = accept_backoff.as_millis() as u64, "socket accept failed; retrying");
+                            tokio::select! {
+                                biased;
+                                () = &mut shutdown => break Ok(()),
+                                () = tokio::time::sleep(accept_backoff) => {}
+                            }
+                            accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_MAXIMUM);
+                            continue;
+                        }
+                        Err(error) => break Err(error.into()),
+                    };
                     // Check credentials before reading a byte, even in a private directory.
                     if stream.peer_cred().ok().map(|c| c.uid()) != Some(self.uid) { continue; }
                     let Ok(permit) = capacity.clone().try_acquire_owned() else {
@@ -226,6 +245,33 @@ impl JsonlListener {
         while connections.join_next().await.is_some() {}
         result
     }
+}
+
+const ACCEPT_BACKOFF_INITIAL: Duration = Duration::from_millis(50);
+const ACCEPT_BACKOFF_MAXIMUM: Duration = Duration::from_secs(1);
+
+/// Errors that describe the moment (resources, an aborted peer), not the listener.
+fn transient_accept_error(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+            | ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::OutOfMemory
+    ) || matches!(
+        error.raw_os_error(),
+        Some(code) if [
+            rustix::io::Errno::MFILE,
+            rustix::io::Errno::NFILE,
+            rustix::io::Errno::NOBUFS,
+            rustix::io::Errno::NOMEM,
+            rustix::io::Errno::PROTO,
+        ]
+        .iter()
+        .any(|errno| errno.raw_os_error() == code)
+    )
 }
 
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(1);
@@ -367,6 +413,18 @@ async fn execute_request<S: LocalJsonlService>(
     let ClientMessage { request, route } = message;
     let id = request_id(&request).to_owned();
     let control = !matches!(request, ClientRequest::Call { .. });
+    let operation = match &request {
+        ClientRequest::Call { method, .. } => method.clone(),
+        ClientRequest::Subscribe { .. } => "subscribe".into(),
+        ClientRequest::Cancel { .. } => "cancel".into(),
+        ClientRequest::Release { .. } => "release".into(),
+        ClientRequest::Shutdown { .. } => "shutdown".into(),
+    };
+    // Admission covers the work AND its undelivered reply: a client that keeps
+    // sending while reading slowly must hit the in-flight limit, not grow a
+    // backlog of finished replies waiting for output space.
+    let permit = Arc::new(permit);
+    let work_permit = permit.clone();
     let work_session = session.clone();
     // Only Release reads routing metadata during dispatch. Keep the original
     // address with the waiter so success and timeout replies remain addressed.
@@ -376,7 +434,7 @@ async fn execute_request<S: LocalJsonlService>(
         .cloned();
     // Dropping a JoinHandle detaches; it never claims effects rolled back.
     let mut work = tokio::spawn(async move {
-        let _permit = permit;
+        let _permit = work_permit;
         let result = crate::catch_task(
             "socket request",
             dispatch(service.as_ref(), &work_session, request, work_route),
@@ -406,8 +464,11 @@ async fn execute_request<S: LocalJsonlService>(
             if control {
                 // Owner loss is the only cleanup that cannot itself fail, so an
                 // unknown control outcome retires the session. Say why.
-                tracing::warn!(request = %id, %reason, "closing socket session after a failed control request");
+                tracing::warn!(request = %id, %operation, owner = session.owner(), %reason, "closing socket session after a failed control request");
                 session.close();
+            } else {
+                // The client only learns the outcome is unknown; keep the cause.
+                tracing::warn!(request = %id, %operation, owner = session.owner(), %reason, "socket request reply unavailable");
             }
             OutputCommand::RequestError {
                 id,
@@ -419,6 +480,7 @@ async fn execute_request<S: LocalJsonlService>(
         }
     };
     let _ = session.output.send(command).await;
+    drop(permit);
 }
 
 fn request_id(request: &ClientRequest) -> &str {

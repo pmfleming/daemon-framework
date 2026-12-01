@@ -717,3 +717,77 @@ async fn stalled_reader_and_response_limits_close_owner_without_blocking_others(
     let mut writer = writer::DeadlineWriter::new(writer, 3, Duration::from_millis(10));
     assert!(writer.write_all(b"oversize").await.is_err());
 }
+
+#[test]
+fn only_momentary_accept_errors_are_retried() {
+    use std::io::{Error, ErrorKind};
+    for errno in [
+        rustix::io::Errno::MFILE,
+        rustix::io::Errno::NFILE,
+        rustix::io::Errno::NOMEM,
+    ] {
+        assert!(super::transient_accept_error(&Error::from_raw_os_error(
+            errno.raw_os_error()
+        )));
+    }
+    assert!(super::transient_accept_error(&Error::from(
+        ErrorKind::ConnectionAborted
+    )));
+    for errno in [
+        rustix::io::Errno::BADF,
+        rustix::io::Errno::INVAL,
+        rustix::io::Errno::NOTSOCK,
+    ] {
+        assert!(!super::transient_accept_error(&Error::from_raw_os_error(
+            errno.raw_os_error()
+        )));
+    }
+}
+
+// A client that keeps sending while reading slowly must run into the in-flight
+// limit; finished replies waiting for output space still hold admission.
+#[tokio::test]
+async fn admission_is_held_until_the_reply_is_queued() {
+    use crate::output_actor::spawn_output_actor_with_writer;
+    let (writer, mut reader) = tokio::io::duplex(1);
+    let (output, task) = spawn_output_actor_with_writer(BasicCorrelation, 1, 16, writer);
+    let _task = crate::AbortOnDrop(task.abort_handle());
+    let session = SocketSession {
+        owner: "unix:test:1".into(),
+        output,
+        closed: tokio::sync::watch::channel(false).0,
+    };
+    let service = Service::new();
+    let slots = Arc::new(tokio::sync::Semaphore::new(3));
+    let mut waiters = tokio::task::JoinSet::new();
+    for id in ["a", "b", "c"] {
+        let message =
+            serde_json::from_value(json!({"op":"call","id":id,"method":"echo","params":{}}))
+                .unwrap();
+        waiters.spawn(super::execute_request(
+            service.clone(),
+            session.clone(),
+            message,
+            slots.clone().try_acquire_owned().unwrap(),
+            Duration::from_secs(5),
+        ));
+    }
+    // The writer is stalled and the queue holds one record, so at least one
+    // finished reply cannot be queued yet and must keep its slot.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        slots.available_permits() < 3,
+        "a reply blocked on output must not free its admission"
+    );
+    let drain = tokio::spawn(async move {
+        let mut sink = Vec::new();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut sink).await;
+    });
+    within_seconds(3, async { while waiters.join_next().await.is_some() {} }).await;
+    assert_eq!(
+        slots.available_permits(),
+        3,
+        "queued replies release admission"
+    );
+    drain.abort();
+}
