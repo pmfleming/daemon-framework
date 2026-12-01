@@ -643,12 +643,7 @@ where
     let line = addressed_message(line, route.as_ref());
     let pending = state.activate(tracked, route);
     emit_line(writer, &line).await?;
-    for (id, stream, event) in pending {
-        if let Some(line) = state.accept_event(Some(id), stream, event)? {
-            write_record(writer, &line).await?;
-        }
-    }
-    Ok(())
+    emit_released(writer, state, pending).await
 }
 
 /// Same envelope as `addressed_message(response_message(..))`, with the
@@ -687,6 +682,19 @@ where
     bytes.push(b'\n');
     let pending = state.activate(tracked, route);
     write_record(writer, &bytes).await?;
+    emit_released(writer, state, pending).await
+}
+
+/// Write the events that waited for a reply that is now on the wire.
+async fn emit_released<P, W>(
+    writer: &mut W,
+    state: &mut OutputState<P>,
+    pending: VecDeque<(String, String, EventPayload)>,
+) -> Result<()>
+where
+    P: CorrelationPolicy,
+    W: AsyncWrite + Unpin,
+{
     for (id, stream, event) in pending {
         if let Some(line) = state.accept_event(Some(id), stream, event)? {
             write_record(writer, &line).await?;

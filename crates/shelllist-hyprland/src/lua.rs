@@ -53,17 +53,17 @@ pub fn focus_workspace(id: i64, on_current_monitor: bool) -> Result<Lua> {
         "hl.dsp.focus({{ workspace = {id}{current} }})"
     )))
 }
-pub fn focus_window(address: &str) -> Result<Lua> {
+fn window_dispatch(dispatcher: &str, address: &str) -> Result<Lua> {
     let address = crate::WindowAddress::parse(address)?;
     Ok(dispatch(format!(
-        "hl.dsp.focus({{ window = 'address:{address}' }})"
+        "{dispatcher}({{ window = 'address:{address}' }})"
     )))
 }
+pub fn focus_window(address: &str) -> Result<Lua> {
+    window_dispatch("hl.dsp.focus", address)
+}
 pub fn close_window(address: &str) -> Result<Lua> {
-    let address = crate::WindowAddress::parse(address)?;
-    Ok(dispatch(format!(
-        "hl.dsp.window.close({{ window = 'address:{address}' }})"
-    )))
+    window_dispatch("hl.dsp.window.close", address)
 }
 pub fn move_window(address: &str, workspace: &str) -> Result<Lua> {
     let address = crate::WindowAddress::parse(address)?;
@@ -99,5 +99,28 @@ pub(crate) fn valid_option(key: &str) -> bool {
 impl PartialEq<String> for Lua {
     fn eq(&self, other: &String) -> bool {
         self.0 == *other
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn window_dispatches_name_one_normalized_address() {
+        for (built, expected) in [
+            (
+                super::focus_window("0xABC"),
+                "local r=hl.dispatch(hl.dsp.focus({ window = 'address:0xabc' })); assert(r.ok,r.error)",
+            ),
+            (
+                super::close_window("0x1"),
+                "local r=hl.dispatch(hl.dsp.window.close({ window = 'address:0x1' })); assert(r.ok,r.error)",
+            ),
+        ] {
+            assert_eq!(built.unwrap(), expected);
+        }
+        for invalid in ["", "0x0", "abc'", "0x123 }) os.exit() --"] {
+            assert!(super::focus_window(invalid).is_err(), "{invalid}");
+            assert!(super::close_window(invalid).is_err(), "{invalid}");
+        }
     }
 }

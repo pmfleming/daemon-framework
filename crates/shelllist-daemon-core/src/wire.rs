@@ -29,15 +29,7 @@ impl<T> Event<T> {
         correlation: Correlation<'_>,
         data: T,
     ) -> Self {
-        let (subscription_id, request_id) = match correlation {
-            Correlation::None => (None, None),
-            Correlation::Subscription(id) => (Some(id.into()), None),
-            Correlation::Request(id) => (None, Some(id.into())),
-            Correlation::Both {
-                subscription_id,
-                request_id,
-            } => (Some(subscription_id.into()), Some(request_id.into())),
-        };
+        let (subscription_id, request_id) = correlation.ids();
         Self {
             protocol: api.protocol,
             version: api.version,
@@ -183,15 +175,7 @@ impl SharedEvent {
         correlation: Correlation<'_>,
         data: std::sync::Arc<serde_json::value::RawValue>,
     ) -> Self {
-        let (subscription_id, request_id) = match correlation {
-            Correlation::None => (None, None),
-            Correlation::Subscription(id) => (Some(id.into()), None),
-            Correlation::Request(id) => (None, Some(id.into())),
-            Correlation::Both {
-                subscription_id,
-                request_id,
-            } => (Some(subscription_id.into()), Some(request_id.into())),
-        };
+        let (subscription_id, request_id) = correlation.ids();
         Self {
             api,
             stream: stream.into(),

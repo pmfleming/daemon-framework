@@ -152,6 +152,33 @@ fn event_contracts(registry: &Value) -> Result<BTreeMap<String, &Value>> {
     Ok(events)
 }
 
+/// Keywords QML validation either checks itself or may ignore as annotations.
+const LEAF_KEYWORDS: &[&str] = &[
+    "$schema",
+    "$id",
+    "title",
+    "description",
+    "default",
+    "examples",
+    "deprecated",
+    "readOnly",
+    "writeOnly",
+    "format",
+    "type",
+    "const",
+    "enum",
+    "required",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "minItems",
+    "maxItems",
+];
+
 // Never silently ignore a newly generated assertion unsupported by QML validation.
 fn check_schema(schema: &Value) -> Result<()> {
     if schema.is_boolean() {
@@ -180,10 +207,8 @@ fn check_schema(schema: &Value) -> Result<()> {
             {
                 return Err("only local schema references are supported".into());
             }
-            "$schema" | "$id" | "$ref" | "title" | "description" | "default" | "examples"
-            | "deprecated" | "readOnly" | "writeOnly" | "format" | "type" | "const" | "enum"
-            | "required" | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
-            | "minLength" | "maxLength" | "pattern" | "minItems" | "maxItems" => (),
+            "$ref" => (),
+            keyword if LEAF_KEYWORDS.contains(&keyword) => (),
             _ => return Err(format!("unsupported QML schema keyword: {key}").into()),
         }
     }

@@ -74,6 +74,21 @@ pub enum Correlation<'a> {
     },
 }
 
+impl Correlation<'_> {
+    /// The owned `(subscription_id, request_id)` pair an envelope carries.
+    pub(crate) fn ids(self) -> (Option<String>, Option<String>) {
+        match self {
+            Self::None => (None, None),
+            Self::Subscription(id) => (Some(id.into()), None),
+            Self::Request(id) => (None, Some(id.into())),
+            Self::Both {
+                subscription_id,
+                request_id,
+            } => (Some(subscription_id.into()), Some(request_id.into())),
+        }
+    }
+}
+
 #[must_use]
 pub fn success(api: ApiIdentity, data: Value) -> Value {
     let mut response = json!({ "protocol": api.protocol, "version": api.version, "ok": true });
