@@ -99,13 +99,88 @@ impl LocalJsonlService for Service {
         super::JsonPayload::encoded(text)
     }
     async fn subscribe(&self, session: &SocketSession, streams: Vec<String>) -> Result<Value> {
-        self.subscribe_value(session, streams).await
+        let admitted = match self.boundary.subscribe(Some(session.owner()), &streams) {
+            Ok(p) => p,
+            Err(e) => return decode(e),
+        };
+        // "ends" models a subscription whose task finished on its own: the
+        // daemon forgets it. "pinned" models one the daemon refuses to cancel.
+        let prefix = match streams.first().map(String::as_str) {
+            Some("ends") => "ended",
+            Some("pinned") => "pinned",
+            _ => "s",
+        };
+        let id = format!("{prefix}-{}", NEXT_OWNER.fetch_add(1, Ordering::Relaxed));
+        if prefix != "ended" {
+            self.claim(session, &id);
+        }
+        if streams == ["burst-preack"] {
+            for revision in 1..=2 {
+                session
+                    .emit(
+                        "test.changed",
+                        json!({"subscription_id": id, "revision":revision}),
+                    )
+                    .await?;
+            }
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        if streams == ["shared"] {
+            // One encoding of the data, shared by every subscriber.
+            let event = shelllist_daemon_core::wire::SharedEvent::new(
+                shelllist_daemon_core::ApiIdentity::new("test", 1),
+                "test.changed",
+                "subscribed",
+                shelllist_daemon_core::Correlation::Subscription(&id),
+                self.shared.clone(),
+            );
+            crate::EventEmitter::from(session.clone())
+                .emit_shared(
+                    "org.example.Test",
+                    event.clone(),
+                    crate::EventCorrelation::subscription(&event),
+                )
+                .await?;
+        } else {
+            session
+                .emit(
+                    "test.changed",
+                    json!({"subscription_id": id, "data": {"first": true}}),
+                )
+                .await?;
+        }
+        decode(admitted.encode(&json!({"data":{"subscription":{"id":id}}})))
     }
     async fn cancel(&self, session: &SocketSession, id: &str) -> Result<Value> {
-        self.cancel_value(session, id).await
+        let _admitted = self
+            .boundary
+            .cancel(Some(session.owner()), id)
+            .map_err(anyhow::Error::msg)?;
+        if id.starts_with("ended-") {
+            return Ok(json!({"ok":false,"error":{"code":"request-not-found"}}));
+        }
+        if id.starts_with("pinned-") {
+            return Ok(json!({"ok":false,"error":{"code":"busy"}}));
+        }
+        let mut resources = self.resources.lock().unwrap();
+        let owned = resources
+            .get(id)
+            .is_some_and(|owner| owner == session.owner());
+        if owned {
+            resources.remove(id);
+        }
+        Ok(json!({"ok":owned}))
     }
     async fn disconnected(&self, session: &SocketSession) {
-        self.disconnected_value(session).await;
+        if self.hang_disconnect.load(Ordering::SeqCst) {
+            self.release_disconnect.notified().await;
+        }
+        self.resources
+            .lock()
+            .unwrap()
+            .retain(|_, owner| owner != session.owner());
+        self.disconnects.fetch_add(1, Ordering::SeqCst);
     }
 }
 impl Service {
@@ -185,94 +260,6 @@ impl Service {
             "bounded synchronous overflow must retire its owner"
         );
         self.completed.notify_one();
-    }
-    async fn subscribe_value(
-        &self,
-        session: &SocketSession,
-        streams: Vec<String>,
-    ) -> Result<Value> {
-        let admitted = match self.boundary.subscribe(Some(session.owner()), &streams) {
-            Ok(p) => p,
-            Err(e) => return decode(e),
-        };
-        // "ends" models a subscription whose task finished on its own: the
-        // daemon forgets it. "pinned" models one the daemon refuses to cancel.
-        let prefix = match streams.first().map(String::as_str) {
-            Some("ends") => "ended",
-            Some("pinned") => "pinned",
-            _ => "s",
-        };
-        let id = format!("{prefix}-{}", NEXT_OWNER.fetch_add(1, Ordering::Relaxed));
-        if prefix != "ended" {
-            self.claim(session, &id);
-        }
-        if streams == ["burst-preack"] {
-            for revision in 1..=2 {
-                session
-                    .emit(
-                        "test.changed",
-                        json!({"subscription_id": id, "revision":revision}),
-                    )
-                    .await?;
-            }
-            self.entered.notify_one();
-            self.release.notified().await;
-        }
-        if streams == ["shared"] {
-            // One encoding of the data, shared by every subscriber.
-            let event = shelllist_daemon_core::wire::SharedEvent::new(
-                shelllist_daemon_core::ApiIdentity::new("test", 1),
-                "test.changed",
-                "subscribed",
-                shelllist_daemon_core::Correlation::Subscription(&id),
-                self.shared.clone(),
-            );
-            crate::EventEmitter::from(session.clone())
-                .emit_shared(
-                    "org.example.Test",
-                    event.clone(),
-                    crate::EventCorrelation::subscription(&event),
-                )
-                .await?;
-        } else {
-            session
-                .emit(
-                    "test.changed",
-                    json!({"subscription_id": id, "data": {"first": true}}),
-                )
-                .await?;
-        }
-        decode(admitted.encode(&json!({"data":{"subscription":{"id":id}}})))
-    }
-    async fn cancel_value(&self, session: &SocketSession, id: &str) -> Result<Value> {
-        let _admitted = self
-            .boundary
-            .cancel(Some(session.owner()), id)
-            .map_err(anyhow::Error::msg)?;
-        if id.starts_with("ended-") {
-            return Ok(json!({"ok":false,"error":{"code":"request-not-found"}}));
-        }
-        if id.starts_with("pinned-") {
-            return Ok(json!({"ok":false,"error":{"code":"busy"}}));
-        }
-        let mut resources = self.resources.lock().unwrap();
-        let owned = resources
-            .get(id)
-            .is_some_and(|owner| owner == session.owner());
-        if owned {
-            resources.remove(id);
-        }
-        Ok(json!({"ok":owned}))
-    }
-    async fn disconnected_value(&self, session: &SocketSession) {
-        if self.hang_disconnect.load(Ordering::SeqCst) {
-            self.release_disconnect.notified().await;
-        }
-        self.resources
-            .lock()
-            .unwrap()
-            .retain(|_, owner| owner != session.owner());
-        self.disconnects.fetch_add(1, Ordering::SeqCst);
     }
 }
 struct Running {

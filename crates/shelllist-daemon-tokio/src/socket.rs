@@ -673,13 +673,14 @@ async fn execute_request<S: LocalJsonlService>(
         work: work.abort_handle(),
         reason: "connection closed",
     };
-    let joined = match tokio::time::timeout(budget, &mut work).await {
-        Ok(joined) => Some(joined),
+    let outcome = match tokio::time::timeout(budget, &mut work).await {
+        Ok(joined) => waited(joined),
         // The work finished between the deadline and detaching: use its reply.
-        Err(_) if !ticket.detach("reply deadline") => Some((&mut work).await),
-        Err(_) => None,
+        Err(_) if !ticket.detach("reply deadline") => waited((&mut work).await),
+        // Detaching already logged the deadline with the work's age.
+        Err(_) => Err(None),
     };
-    let command = match waited_outcome(joined) {
+    let command = match outcome {
         Ok((JsonPayload::Value(value), cancelled)) => {
             response_command(id, Ok(value), cancelled, route)
         }
@@ -746,17 +747,15 @@ async fn run_accepted<S: LocalJsonlService>(
     result
 }
 
-/// The reply, or why it is unavailable; `None` when detaching already logged
-/// the deadline with the work's age.
-fn waited_outcome(
-    joined: Option<std::result::Result<Option<Result<DispatchReply>>, tokio::task::JoinError>>,
+/// The reply of joined work, or why it is unavailable.
+fn waited(
+    joined: std::result::Result<Option<Result<DispatchReply>>, tokio::task::JoinError>,
 ) -> std::result::Result<DispatchReply, Option<String>> {
     match joined {
-        Some(Ok(Some(Ok(reply)))) => Ok(reply),
-        Some(Ok(Some(Err(error)))) => Err(Some(format!("{error:#}"))),
-        Some(Ok(None)) => Err(Some("reply abandoned".to_owned())),
-        Some(Err(error)) => Err(Some(format!("request task failed: {error}"))),
-        None => Err(None),
+        Ok(Some(Ok(reply))) => Ok(reply),
+        Ok(Some(Err(error))) => Err(Some(format!("{error:#}"))),
+        Ok(None) => Err(Some("reply abandoned".to_owned())),
+        Err(error) => Err(Some(format!("request task failed: {error}"))),
     }
 }
 
