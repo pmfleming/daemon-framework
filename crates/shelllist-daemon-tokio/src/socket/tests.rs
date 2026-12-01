@@ -122,59 +122,69 @@ impl Service {
             Ok(p) => p,
             Err(e) => return decode(e),
         };
-        if method == "hold-op" {
-            // An operation reporting progress before its acknowledgement.
-            session
-                .emit("test.changed", json!({"subscription_id":"op-late"}))
-                .await?;
-        }
-        if method == "hold" || method == "hold-op" {
-            self.entered.notify_one();
-            self.release.notified().await;
-            self.resources
-                .lock()
-                .unwrap()
-                .insert("late".into(), session.owner().into());
-            self.completed.notify_one();
-        }
-        if method == "burst-sync" {
-            self.resources
-                .lock()
-                .unwrap()
-                .insert("sync".into(), session.owner().into());
-            let emitter = crate::EventEmitter::from(session.clone());
-            for revision in 1..=64 {
-                if emitter
-                    .emit_sync("org.example.Test", "changed", json!({"revision":revision}))
-                    .is_err()
-                {
-                    break;
-                }
+        let echo = || serde_json::from_str::<Value>(params.get());
+        let value = match method {
+            "large" => json!({"data": "🦀".repeat(2*1024*1024)}),
+            "hold" => {
+                self.hold(session).await;
+                echo()?
             }
-            assert!(
-                emitter.is_closed(),
-                "bounded synchronous overflow must retire its owner"
-            );
-            self.completed.notify_one();
-        }
-        let value = if method == "large" {
-            json!({"data": "🦀".repeat(2*1024*1024)})
-        } else if method == "hold-op" {
-            json!({"data":{"subscription":{"id":"op-late"}}})
-        } else if method == "owned-status" {
-            let params: Value = serde_json::from_str(params.get())?;
-            let owned = params["id"].as_str().is_some_and(|id| {
-                self.resources
-                    .lock()
-                    .unwrap()
-                    .get(id)
-                    .is_some_and(|owner| owner == session.owner())
-            });
-            json!({"owned": owned})
-        } else {
-            serde_json::from_str(params.get())?
+            "hold-op" => {
+                // An operation reporting progress before its acknowledgement.
+                session
+                    .emit("test.changed", json!({"subscription_id":"op-late"}))
+                    .await?;
+                self.hold(session).await;
+                json!({"data":{"subscription":{"id":"op-late"}}})
+            }
+            "burst-sync" => {
+                self.burst_sync(session);
+                echo()?
+            }
+            "owned-status" => {
+                let id = echo()?["id"].as_str().map(str::to_owned);
+                json!({"owned": id.is_some_and(|id| self.owns(session, &id))})
+            }
+            _ => echo()?,
         };
         decode(admitted.encode(&value))
+    }
+    fn owns(&self, session: &SocketSession, id: &str) -> bool {
+        self.resources
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|owner| owner == session.owner())
+    }
+    fn claim(&self, session: &SocketSession, id: &str) {
+        self.resources
+            .lock()
+            .unwrap()
+            .insert(id.into(), session.owner().into());
+    }
+    /// Waits for `release`, then records its late effect.
+    async fn hold(&self, session: &SocketSession) {
+        self.entered.notify_one();
+        self.release.notified().await;
+        self.claim(session, "late");
+        self.completed.notify_one();
+    }
+    fn burst_sync(&self, session: &SocketSession) {
+        self.claim(session, "sync");
+        let emitter = crate::EventEmitter::from(session.clone());
+        for revision in 1..=64 {
+            if emitter
+                .emit_sync("org.example.Test", "changed", json!({"revision":revision}))
+                .is_err()
+            {
+                break;
+            }
+        }
+        assert!(
+            emitter.is_closed(),
+            "bounded synchronous overflow must retire its owner"
+        );
+        self.completed.notify_one();
     }
     async fn subscribe_value(
         &self,
@@ -194,10 +204,7 @@ impl Service {
         };
         let id = format!("{prefix}-{}", NEXT_OWNER.fetch_add(1, Ordering::Relaxed));
         if prefix != "ended" {
-            self.resources
-                .lock()
-                .unwrap()
-                .insert(id.clone(), session.owner().into());
+            self.claim(session, &id);
         }
         if streams == ["burst-preack"] {
             for revision in 1..=2 {
@@ -294,6 +301,12 @@ impl Running {
             service,
         }
     }
+    async fn connect(&self) -> BufReader<UnixStream> {
+        BufReader::new(UnixStream::connect(&self.path).await.unwrap())
+    }
+    fn disconnects(&self) -> u64 {
+        self.service.disconnects.load(Ordering::SeqCst)
+    }
     async fn finish(self) {
         let _ = self.stop.send(());
         within_seconds(3, self.task).await.unwrap().unwrap();
@@ -308,6 +321,11 @@ async fn send(stream: &mut BufReader<UnixStream>, value: Value) {
         .await
         .unwrap();
 }
+/// A routed control Release of everything consumer "view" owns in `generation`.
+async fn release(stream: &mut BufReader<UnixStream>, id: &str, generation: u64) {
+    let route = json!({"consumerId":"view","localId":id,"generation":generation,"kind":"control"});
+    send(stream, json!({"op":"release","id":id,"route":route})).await;
+}
 async fn next(stream: &mut BufReader<UnixStream>) -> Value {
     next_with_bytes(stream).await.0
 }
@@ -318,6 +336,19 @@ async fn next_with_bytes(stream: &mut BufReader<UnixStream>) -> (Value, usize) {
         .unwrap();
     assert!(bytes > 0);
     (serde_json::from_str(&line).unwrap(), bytes)
+}
+/// Reads records until the server closes the connection.
+async fn until_eof(stream: &mut BufReader<UnixStream>, mut each: impl FnMut(&str)) {
+    within_seconds(3, async {
+        loop {
+            let mut line = String::new();
+            if stream.read_line(&mut line).await.unwrap() == 0 {
+                break;
+            }
+            each(&line);
+        }
+    })
+    .await;
 }
 async fn until(mut predicate: impl FnMut() -> bool) {
     within_seconds(3, async {
@@ -349,8 +380,8 @@ async fn event_overflows_retire_only_their_owner_and_keep_peers_responsive() {
             ..Default::default()
         })
         .await;
-        let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
-        let mut peer = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+        let mut client = server.connect().await;
+        let mut peer = server.connect().await;
         let (request, completed) = if pre_ack {
             (
                 json!({"id":"sub","op":"subscribe","streams":["burst-preack"]}),
@@ -364,21 +395,15 @@ async fn event_overflows_retire_only_their_owner_and_keep_peers_responsive() {
         };
         send(&mut client, request).await;
         within_seconds(3, completed.notified()).await;
-        until(|| server.service.disconnects.load(Ordering::SeqCst) > 0).await;
+        until(|| server.disconnects() > 0).await;
         assert!(server.service.resources.lock().unwrap().is_empty());
         if pre_ack {
             assert_eq!(next(&mut client).await["kind"], "transport-error");
             server.service.release.notify_one();
         }
         // Real EOF in both scenarios; no event may follow the pre-ack error.
-        within_seconds(3, async {
-            loop {
-                let mut line = String::new();
-                if client.read_line(&mut line).await.unwrap() == 0 {
-                    break;
-                }
-                assert!(!pre_ack, "unexpected output after transport error");
-            }
+        until_eof(&mut client, |_| {
+            assert!(!pre_ack, "unexpected output after transport error");
         })
         .await;
         // Accepted work can finish late; wait for its actual admission release.
@@ -390,12 +415,10 @@ async fn event_overflows_retire_only_their_owner_and_keep_peers_responsive() {
                 .is_ok()
         })
         .await;
-        send(
-            &mut peer,
-            json!({"id":"peer","op":"call","method":"echo","params":{"live":true}}),
-        )
-        .await;
-        assert_eq!(next(&mut peer).await["response"]["live"], true);
+        assert_eq!(
+            call(&mut peer, "peer", "echo").await["response"]["live"],
+            true
+        );
         drop(peer);
         server.finish().await;
     }
@@ -433,8 +456,8 @@ async fn filesystem_lock_stale_socket_modes_and_inode_cleanup() {
 #[tokio::test]
 async fn routes_early_events_release_and_connection_ownership() {
     let server = Running::start(JsonlSocketConfig::default()).await;
-    let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
-    let mut b = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
     let call_route = client_route("view", 2, RouteKind::Call);
     send(
         &mut a,
@@ -467,7 +490,7 @@ async fn routes_early_events_release_and_connection_ownership() {
     let response = next(&mut b).await;
     assert_eq!(response["route"], json!(control_route));
     assert_eq!(response["response"]["ok"], false);
-    send(&mut a,json!({"op":"release","id":"release","route":{"consumerId":"view","localId":"release","generation":2,"kind":"control"}})).await;
+    release(&mut a, "release", 2).await;
     assert_eq!(next(&mut a).await["response"]["released"], 1);
     assert!(server.service.resources.lock().unwrap().is_empty());
     send(
@@ -485,7 +508,7 @@ async fn routes_early_events_release_and_connection_ownership() {
 #[tokio::test]
 async fn encoded_replies_reach_the_wire_unchanged_and_still_correlate() {
     let server = Running::start(JsonlSocketConfig::default()).await;
-    let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut client = server.connect().await;
     let route = client_route("view", 3, RouteKind::Call);
     let params = json!({"text":"quote \" and 🦀","nested":{"list":[1,2,3]}});
     send(
@@ -519,7 +542,7 @@ async fn shared_events_reach_every_session_from_one_encoding() {
     let mut lines = Vec::new();
     let mut clients = Vec::new();
     for consumer in ["a", "b"] {
-        let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+        let mut client = server.connect().await;
         let route = client_route(consumer, 1, RouteKind::Subscription);
         send(
             &mut client,
@@ -642,17 +665,17 @@ async fn subscribe_routed(
 #[tokio::test]
 async fn release_of_an_ended_subscription_keeps_the_session() {
     let server = Running::start(JsonlSocketConfig::default()).await;
-    let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut client = server.connect().await;
     let route = client_route("view", 3, RouteKind::Subscription);
     subscribe_routed(&mut client, "ended", json!(["ends"]), &route).await;
     subscribe_routed(&mut client, "live", json!(["test.changed"]), &route).await;
-    send(&mut client,json!({"op":"release","id":"release","route":{"consumerId":"view","localId":"release","generation":3,"kind":"control"}})).await;
+    release(&mut client, "release", 3).await;
     let released = next(&mut client).await;
     assert_eq!(released["ok"], true, "{released}");
     assert_eq!(released["response"]["released"], 2);
     assert!(server.service.resources.lock().unwrap().is_empty());
     // Same connection still serves, and the released IDs are no longer owned.
-    send(&mut client,json!({"op":"release","id":"again","route":{"consumerId":"view","localId":"again","generation":3,"kind":"control"}})).await;
+    release(&mut client, "again", 3).await;
     assert_eq!(next(&mut client).await["response"]["released"], 0);
     send(
         &mut client,
@@ -660,7 +683,7 @@ async fn release_of_an_ended_subscription_keeps_the_session() {
     )
     .await;
     assert_eq!(next(&mut client).await["response"]["live"], true);
-    assert_eq!(server.service.disconnects.load(Ordering::SeqCst), 0);
+    assert_eq!(server.disconnects(), 0);
     drop(client);
     server.finish().await;
 }
@@ -668,25 +691,19 @@ async fn release_of_an_ended_subscription_keeps_the_session() {
 #[tokio::test]
 async fn release_refused_by_the_daemon_still_retires_the_session() {
     let server = Running::start(JsonlSocketConfig::default()).await;
-    let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut client = server.connect().await;
     let route = client_route("view", 4, RouteKind::Subscription);
     subscribe_routed(&mut client, "pinned", json!(["pinned"]), &route).await;
-    send(&mut client,json!({"op":"release","id":"release","route":{"consumerId":"view","localId":"release","generation":4,"kind":"control"}})).await;
+    release(&mut client, "release", 4).await;
     // Ownership is uncertain, so owner loss must clean up: the server closes.
     // The outcome-unknown reply races that close and may not be delivered.
-    within_seconds(3, async {
-        loop {
-            let mut line = String::new();
-            if client.read_line(&mut line).await.unwrap() == 0 {
-                break;
-            }
-            let reply: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(reply["id"], "release", "{reply}");
-            assert_eq!(reply["outcome"], "outcome-unknown", "{reply}");
-        }
+    until_eof(&mut client, |line| {
+        let reply: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(reply["id"], "release", "{reply}");
+        assert_eq!(reply["outcome"], "outcome-unknown", "{reply}");
     })
     .await;
-    until(|| server.service.disconnects.load(Ordering::SeqCst) > 0).await;
+    until(|| server.disconnects() > 0).await;
     server.finish().await;
 }
 
@@ -697,7 +714,7 @@ async fn saturated_requests_leave_controls_available_and_shutdown_drains_accepte
         ..Default::default()
     })
     .await;
-    let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut client = server.connect().await;
     send(
         &mut client,
         json!({"op":"call","id":"held","method":"hold"}),
@@ -713,12 +730,7 @@ async fn saturated_requests_leave_controls_available_and_shutdown_drains_accepte
         assert_eq!(response["id"], "rejected");
         assert_eq!(response["outcome"], "rejected-before-dispatch");
     }
-    send(
-        &mut client,
-        json!({"op":"cancel","id":"control","request_id":"absent"}),
-    )
-    .await;
-    assert_eq!(next(&mut client).await["id"], "control");
+    cancel_control(&mut client, "absent").await;
     send(&mut client, json!({"op":"shutdown","id":"done"})).await;
     // Shutdown waits for the already-admitted effect; it must not acknowledge early.
     let mut line = String::new();
@@ -743,7 +755,7 @@ async fn deadlines_do_not_abort_effects_or_free_shared_admission_and_late_work_i
         ..Default::default()
     })
     .await;
-    let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut a = server.connect().await;
     let route = client_route("view", 2, RouteKind::Call);
     send(
         &mut a,
@@ -761,21 +773,12 @@ async fn deadlines_do_not_abort_effects_or_free_shared_admission_and_late_work_i
             .call(Some(":dbus-owner"), "another", "{}")
             .is_err()
     );
-    send(
-        &mut a,
-        json!({"op":"cancel","id":"control","request_id":"none"}),
-    )
-    .await;
-    assert_eq!(next(&mut a).await["id"], "control");
+    cancel_control(&mut a, "none").await;
     drop(a);
-    until(|| server.service.disconnects.load(Ordering::SeqCst) > 0).await;
+    until(|| server.disconnects() > 0).await;
     server.service.release.notify_one();
     server.service.completed.notified().await;
-    until(|| {
-        server.service.disconnects.load(Ordering::SeqCst) > 1
-            && server.service.resources.lock().unwrap().is_empty()
-    })
-    .await;
+    until(|| server.disconnects() > 1 && server.service.resources.lock().unwrap().is_empty()).await;
     assert!(
         server
             .service
@@ -792,7 +795,7 @@ async fn fragmented_utf8_oversized_frame_resynchronization_and_long_response() {
         ..Default::default()
     })
     .await;
-    let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut a = server.connect().await;
     // Blank records are silent; malformed JSON and invalid routes never dispatch.
     a.get_mut().write_all(b"\n \n{\n{\"op\":\"call\",\"id\":\"bad\",\"method\":\"hold\",\"route\":{\"consumerId\":\"v\",\"localId\":\"l\",\"generation\":1,\"kind\":\"control\"}}\n")
         .await.unwrap();
@@ -833,10 +836,10 @@ async fn stalled_reader_and_response_limits_close_owner_without_blocking_others(
         ..Default::default()
     })
     .await;
-    let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut a = server.connect().await;
     send(&mut a, json!({"op":"call","id":"large","method":"large"})).await;
-    until(|| server.service.disconnects.load(Ordering::SeqCst) > 0).await;
-    let mut b = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    until(|| server.disconnects() > 0).await;
+    let mut b = server.connect().await;
     send(&mut b, json!({"op":"call","id":"ok","method":"echo"})).await;
     assert_eq!(next(&mut b).await["id"], "ok");
     drop(a);
@@ -941,6 +944,17 @@ async fn call(stream: &mut BufReader<UnixStream>, id: &str, method: &str) -> Val
     assert_eq!(reply["id"], id, "{reply}");
     reply
 }
+/// Cancels `request_id` as control request "control" and returns its reply.
+async fn cancel_control(stream: &mut BufReader<UnixStream>, request_id: &str) -> Value {
+    send(
+        stream,
+        json!({"op":"cancel","id":"control","request_id":request_id}),
+    )
+    .await;
+    let reply = next(stream).await;
+    assert_eq!(reply["id"], "control", "{reply}");
+    reply
+}
 fn abandoned_rejection(reply: &Value) -> bool {
     reply["outcome"] == "rejected-before-dispatch"
         && reply["error"]
@@ -994,7 +1008,7 @@ async fn abandoned_calls_are_capped_across_reconnects_and_controls_stay_availabl
             ..Default::default()
         })
         .await;
-        let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+        let mut a = server.connect().await;
         send(&mut a, json!({"op":"call","id":"hung","method":"hold"})).await;
         within_seconds(3, server.service.entered.notified()).await;
         if detached_by == "reply deadline" {
@@ -1002,18 +1016,12 @@ async fn abandoned_calls_are_capped_across_reconnects_and_controls_stay_availabl
             let rejected = call(&mut a, "next", "echo").await;
             assert!(abandoned_rejection(&rejected), "{rejected}");
             // Cleanup controls keep their own lane and still dispatch.
-            send(
-                &mut a,
-                json!({"op":"cancel","id":"control","request_id":"none"}),
-            )
-            .await;
-            let control = next(&mut a).await;
-            assert_eq!(control["id"], "control");
+            let control = cancel_control(&mut a, "none").await;
             assert_eq!(control["ok"], true, "{control}");
         }
         // Reconnecting does not reset the bound: the hung work outlives its owner.
         drop(a);
-        let mut b = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+        let mut b = server.connect().await;
         within_seconds(3, async {
             while !abandoned_rejection(&call(&mut b, "reconnected", "echo").await) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1055,7 +1063,7 @@ async fn slow_disconnect_cleanup_releases_the_connection_slot() {
     })
     .await;
     server.service.hang_disconnect.store(true, Ordering::SeqCst);
-    let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut a = server.connect().await;
     assert_eq!(
         call(&mut a, "first", "echo").await["response"]["live"],
         true
@@ -1065,7 +1073,7 @@ async fn slow_disconnect_cleanup_releases_the_connection_slot() {
     // listener closes surplus connections without a reply.
     let mut b = within_seconds(3, async {
         loop {
-            let mut stream = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+            let mut stream = server.connect().await;
             // A refused connection may already be closed: tolerate EPIPE.
             let request = format!("{}\n", json!({"op":"call","id":"second","method":"echo"}));
             let _ = stream.get_mut().write_all(request.as_bytes()).await;
@@ -1081,7 +1089,7 @@ async fn slow_disconnect_cleanup_releases_the_connection_slot() {
         }
     })
     .await;
-    assert_eq!(server.service.disconnects.load(Ordering::SeqCst), 0);
+    assert_eq!(server.disconnects(), 0);
     assert_eq!(
         logs.matching(&["work continues detached", "disconnect cleanup deadline"])
             .len(),
@@ -1093,7 +1101,7 @@ async fn slow_disconnect_cleanup_releases_the_connection_slot() {
         .hang_disconnect
         .store(false, Ordering::SeqCst);
     server.service.release_disconnect.notify_waiters();
-    until(|| server.service.disconnects.load(Ordering::SeqCst) == 1).await;
+    until(|| server.disconnects() == 1).await;
     assert_eq!(call(&mut b, "third", "echo").await["id"], "third");
     drop(b);
     server.finish().await;
@@ -1110,7 +1118,7 @@ async fn late_reply_of_abandoned_work_releases_its_early_events() {
         ..Default::default()
     })
     .await;
-    let mut a = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let mut a = server.connect().await;
     send(&mut a, json!({"op":"call","id":"op","method":"hold-op"})).await;
     within_seconds(3, server.service.entered.notified()).await;
     // Its early event fills the one-entry buffer; the reply never comes.
@@ -1129,7 +1137,7 @@ async fn late_reply_of_abandoned_work_releases_its_early_events() {
     let event = next(&mut a).await;
     assert_eq!(event["kind"], "event", "{event}");
     assert_eq!(event["event"]["subscription_id"], id);
-    assert_eq!(server.service.disconnects.load(Ordering::SeqCst), 0);
+    assert_eq!(server.disconnects(), 0);
     drop(a);
     server.finish().await;
 }

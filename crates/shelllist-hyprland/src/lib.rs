@@ -541,6 +541,12 @@ mod tests {
         time,
     };
 
+    fn connected() -> Event {
+        Event::Connected {
+            instance: "test".into(),
+        }
+    }
+
     async fn socket_fixture(socket: &str) -> (tempfile::TempDir, Client, tokio::net::UnixListener) {
         let root = tempfile::tempdir().unwrap();
         let instance = root.path().join("hypr/test");
@@ -679,12 +685,7 @@ mod tests {
         let (sender, mut events) = mpsc::channel(1);
         let watcher = tokio::spawn(client.watch_events(sender));
         let (_stream, _) = event.accept().await.unwrap();
-        assert_eq!(
-            events.recv().await,
-            Some(Event::Connected {
-                instance: "test".into()
-            })
-        );
+        assert_eq!(events.recv().await, Some(connected()));
         drop(events);
         watcher.await.unwrap();
     }
@@ -720,12 +721,7 @@ mod tests {
         for _ in 0..100 {
             tokio::task::yield_now().await;
         }
-        assert_eq!(
-            events.recv().await,
-            Some(Event::Connected {
-                instance: "test".into()
-            })
-        );
+        assert_eq!(events.recv().await, Some(connected()));
         assert_eq!(
             time::timeout(Duration::from_secs(2), events.recv())
                 .await
@@ -876,12 +872,7 @@ mod tests {
             let (sender, mut events) = mpsc::channel(8);
             let watcher = tokio::spawn(client.watch_events(sender));
             let (mut stream, _) = listener.accept().await.unwrap();
-            assert_eq!(
-                events.recv().await,
-                Some(Event::Connected {
-                    instance: "test".into()
-                })
-            );
+            assert_eq!(events.recv().await, Some(connected()));
             stream.write_all(&bytes).await.unwrap();
             if let Some(expected) = failure {
                 let Some(Event::Disconnected(Some(cause))) =
@@ -928,12 +919,7 @@ mod tests {
         let (sender, mut events) = mpsc::channel(8);
         let task = tokio::spawn(client.watch_events(sender));
         let (mut stream, _) = listener.accept().await.unwrap();
-        assert_eq!(
-            events.recv().await.unwrap(),
-            Event::Connected {
-                instance: "test".into()
-            }
-        );
+        assert_eq!(events.recv().await.unwrap(), connected());
         stream
             .write_all(b"windowtitlev2>>123,bad \xff\nworkspace>>1\n")
             .await
@@ -975,12 +961,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            events.recv().await.unwrap(),
-            Event::Connected {
-                instance: "test".into()
-            }
-        );
+        assert_eq!(events.recv().await.unwrap(), connected());
         drop(events);
         time::timeout(Duration::from_secs(1), task)
             .await

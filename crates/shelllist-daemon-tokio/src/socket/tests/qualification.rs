@@ -169,7 +169,7 @@ async fn mixed_native_owners_with_stalled_peer_is_a_correctness_self_test() {
     let measured = support::mixed(&mut peers, workload).await;
     // Observe writer-driven retirement BEFORE closing the unread socket. Do not
     // mistake ordinary caller disconnect cleanup for stalled-writer evidence.
-    until(|| server.service.disconnects.load(Ordering::SeqCst) > 0).await;
+    until(|| server.disconnects() > 0).await;
     until(|| server.service.resources.lock().unwrap().is_empty()).await;
     for peer in &mut peers {
         peer.step(Step::Read, 256).await.unwrap();
@@ -177,7 +177,7 @@ async fn mixed_native_owners_with_stalled_peer_is_a_correctness_self_test() {
     // Keep cleanup reachable on an ordinary Result failure.
     drop(peers);
     drop(stalled);
-    until(|| server.service.disconnects.load(Ordering::SeqCst) >= 4).await;
+    until(|| server.disconnects() >= 4).await;
     let measured = measured.unwrap();
     for owner in measured["owners"].as_array().unwrap() {
         assert_eq!(owner["latency"]["read"]["n"], 16);

@@ -1,7 +1,11 @@
 //! Opt-in installed-compositor acceptance in an isolated nested Wayland session.
-use shelllist_hyprland::{Client, workspace};
+use shelllist_hyprland::{
+    Client, CompositorEvent, Event, Lua, lua,
+    workspace::{self, PinnedState, Window},
+};
 use std::{
     fs,
+    future::Future,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -13,6 +17,11 @@ impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+impl Process {
+    fn exited(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_some()
     }
 }
 fn spawn(binary: &Path, args: &[&str], runtime: &Path, display: &str, log: &str) -> Process {
@@ -45,6 +54,138 @@ fn spawn(binary: &Path, args: &[&str], runtime: &Path, display: &str, log: &str)
     )
 }
 
+/// Probe up to `attempts` times, sleeping `interval` after each miss.
+async fn poll<T, F: Future<Output = Option<T>>>(
+    attempts: usize,
+    interval: Duration,
+    mut probe: impl FnMut() -> F,
+) -> Option<T> {
+    for _ in 0..attempts {
+        if let Some(found) = probe().await {
+            return Some(found);
+        }
+        tokio::time::sleep(interval).await;
+    }
+    None
+}
+
+fn wayland_socket(root: &Path, accept: impl Fn(&str) -> bool) -> Option<String> {
+    fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| !n.ends_with(".lock") && accept(n))
+}
+
+/// The nested parent display: an existing one, or a private sway/weston.
+async fn parent_display(root: &Path, weston: &Path) -> (Option<Process>, String) {
+    let parent_config = root.join("parent.conf");
+    fs::write(&parent_config, "output HEADLESS-1 mode 1280x720\n").unwrap();
+    if let Ok(display) = std::env::var("WORKSPACE_TEST_PARENT_DISPLAY") {
+        return (None, display);
+    }
+    let mut parent = match std::env::var_os("WORKSPACE_TEST_SWAY").map(PathBuf::from) {
+        Some(sway) => spawn(
+            &sway,
+            &[
+                "--config",
+                parent_config.to_str().unwrap(),
+                "--unsupported-gpu",
+            ],
+            root,
+            "unavailable",
+            "parent.log",
+        ),
+        None => spawn(
+            &weston.join("bin/weston"),
+            &[
+                "--backend=headless",
+                "--renderer=gl",
+                "--socket=workspace-parent",
+                "--no-config",
+                "--shell=kiosk-shell.so",
+                "--idle-time=0",
+            ],
+            root,
+            "unavailable",
+            "parent.log",
+        ),
+    };
+    let display = poll(100, Duration::from_millis(100), || {
+        assert!(!parent.exited(), "parent exited; see parent.log");
+        let found = wayland_socket(root, |n| {
+            n.starts_with("wayland-") || n == "workspace-parent"
+        });
+        async move { found }
+    })
+    .await
+    .expect("parent socket");
+    (Some(parent), display)
+}
+
+async fn private_client(root: &Path, compositor: &mut Process) -> Client {
+    poll(150, Duration::from_millis(100), || {
+        assert!(!compositor.exited(), "Hyprland exited; see hyprland.log");
+        let instances: Vec<String> = fs::read_dir(root.join("hypr"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        async move {
+            for instance in instances {
+                let probe = Client::new(root.into(), Some(instance));
+                if probe.request_exact("j/monitors").await.is_ok() {
+                    return Some(probe);
+                }
+            }
+            None
+        }
+    })
+    .await
+    .expect("private Hyprland IPC did not start")
+}
+
+async fn mapped_window(client: &Client, app: &Process, interval: Duration) -> Option<Window> {
+    let pid = app.0.id();
+    poll(100, interval, || async move {
+        workspace::snapshot(client)
+            .await
+            .unwrap()
+            .windows
+            .into_iter()
+            .find(|w| w.pid == pid && w.mapped)
+    })
+    .await
+}
+
+async fn wait_exit(app: &mut Process, interval: Duration) -> bool {
+    poll(100, interval, || {
+        let exited = app.exited().then_some(());
+        async move { exited }
+    })
+    .await
+    .is_some()
+}
+
+async fn run(client: &Client, source: anyhow::Result<Lua>) {
+    workspace::execute(client, &source.unwrap()).await.unwrap();
+}
+
+async fn rejects(client: &Client, source: anyhow::Result<Lua>) -> bool {
+    workspace::execute(client, &source.unwrap()).await.is_err()
+}
+
+async fn pinned(client: &Client, token: &str, window: &Window, workspace: i64) -> PinnedState {
+    workspace::pinned_state(client, token, &window.address, window.pid, workspace)
+        .await
+        .unwrap()
+}
+
+async fn snapshot(client: &Client) -> workspace::Snapshot {
+    workspace::snapshot(client).await.unwrap()
+}
+
 #[tokio::test]
 #[ignore = "requires WORKSPACE_TEST_WESTON, WORKSPACE_TEST_HYPRLAND and a nested renderer"]
 async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching_window() {
@@ -57,62 +198,7 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
         .keep();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     eprintln!("private compositor evidence: {}", root.display());
-    let sway = std::env::var_os("WORKSPACE_TEST_SWAY").map(PathBuf::from);
-    let parent_config = root.join("parent.conf");
-    fs::write(&parent_config, "output HEADLESS-1 mode 1280x720\n").unwrap();
-    let existing_parent = std::env::var("WORKSPACE_TEST_PARENT_DISPLAY").ok();
-    let mut parent = if existing_parent.is_some() {
-        None
-    } else if let Some(sway) = sway {
-        Some(spawn(
-            &sway,
-            &[
-                "--config",
-                parent_config.to_str().unwrap(),
-                "--unsupported-gpu",
-            ],
-            &root,
-            "unavailable",
-            "parent.log",
-        ))
-    } else {
-        Some(spawn(
-            &weston.join("bin/weston"),
-            &[
-                "--backend=headless",
-                "--renderer=gl",
-                "--socket=workspace-parent",
-                "--no-config",
-                "--shell=kiosk-shell.so",
-                "--idle-time=0",
-            ],
-            &root,
-            "unavailable",
-            "parent.log",
-        ))
-    };
-    let mut parent_display = existing_parent;
-    for _ in 0..100 {
-        if parent_display.is_some() {
-            break;
-        }
-        assert!(
-            parent.as_mut().unwrap().0.try_wait().unwrap().is_none(),
-            "parent exited; see parent.log"
-        );
-        parent_display = fs::read_dir(&root)
-            .unwrap()
-            .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
-            .find(|n| {
-                (n.starts_with("wayland-") || n == "workspace-parent") && !n.ends_with(".lock")
-            });
-        if parent_display.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let parent_display = parent_display.expect("parent socket");
+    let (_parent, parent_display) = parent_display(&root, &weston).await;
     let config = root.join("hyprland.lua");
     fs::write(
         &config,
@@ -126,93 +212,44 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
         &parent_display,
         "hyprland.log",
     );
-    let mut client = None;
-    for _ in 0..150 {
-        assert!(
-            compositor.0.try_wait().unwrap().is_none(),
-            "Hyprland exited; see hyprland.log"
-        );
-        if let Ok(entries) = fs::read_dir(root.join("hypr")) {
-            for entry in entries.flatten() {
-                let probe = Client::new(
-                    root.clone(),
-                    Some(entry.file_name().to_string_lossy().into_owned()),
-                );
-                if probe.request_exact("j/monitors").await.is_ok() {
-                    client = Some(probe);
-                    break;
-                }
-            }
-        }
-        if client.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let client = client.expect("private Hyprland IPC did not start");
+    let client = private_client(&root, &mut compositor).await;
     compile_builders_without_effects(&client).await;
     let (event_sender, mut event_receiver) = tokio::sync::mpsc::channel(1024);
     let event_task = tokio::spawn(client.clone().watch_events(event_sender));
     assert!(
-        matches!(event_receiver.recv().await, Some(shelllist_hyprland::Event::Connected { instance }) if Some(instance.as_str()) == client.instance_signature().unwrap())
+        matches!(event_receiver.recv().await, Some(Event::Connected { instance }) if Some(instance.as_str()) == client.instance_signature().unwrap())
     );
-    let initial = workspace::snapshot(&client).await.unwrap();
+    let initial = snapshot(&client).await;
     assert!(!initial.monitors.is_empty());
     let monitor = &initial.monitors[0];
-    workspace::execute(
+    run(
         &client,
-        &workspace::focus_local(&monitor.name, monitor.active_workspace.id.unwrap(), 6, true)
-            .unwrap(),
+        workspace::focus_local(&monitor.name, monitor.active_workspace.id.unwrap(), 6, true),
     )
-    .await
-    .unwrap();
-    let display = fs::read_dir(&root)
-        .unwrap()
-        .flatten()
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .find(|n| n.starts_with("wayland-") && !n.ends_with(".lock") && n != &parent_display)
+    .await;
+    let display = wayland_socket(&root, |n| n.starts_with("wayland-") && n != parent_display)
         .expect("private Wayland socket");
-    let mut app = spawn(
-        &weston.join("bin/weston-flower"),
-        &[],
-        &root,
-        &display,
-        "window.log",
-    );
-    let mut target = None;
-    for _ in 0..100 {
-        let snapshot = workspace::snapshot(&client).await.unwrap();
-        target = snapshot
-            .windows
-            .into_iter()
-            .find(|w| w.pid == app.0.id() && w.mapped);
-        if target.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let target = target.expect("test window did not map");
+    let flower = |log: &str| spawn(&weston.join("bin/weston-flower"), &[], &root, &display, log);
+
+    let mut app = flower("window.log");
+    let target = mapped_window(&client, &app, Duration::from_millis(100))
+        .await
+        .expect("test window did not map");
+    let (address, pid) = (target.address.as_str(), target.pid);
     assert_eq!(target.workspace.id, Some(6));
-    let pinned = workspace::pinned_snapshot(&client, &monitor.name, 6, "probe-1")
+    let pinned_close = workspace::pinned_snapshot(&client, &monitor.name, 6, "probe-1")
         .await
         .unwrap();
-    assert!(
-        pinned
-            .windows
-            .iter()
-            .any(|window| window.address == target.address)
-    );
-    let token = format!("probe-1-{}", target.address);
-    workspace::execute(
+    assert!(pinned_close.windows.iter().any(|w| w.address == address));
+    let token = format!("probe-1-{address}");
+    run(
         &client,
-        &workspace::move_local(&target.address, target.pid, 6, 7, &monitor.name).unwrap(),
+        workspace::move_local(address, pid, 6, 7, &monitor.name),
     )
-    .await
-    .unwrap();
+    .await;
+    let focused = snapshot(&client).await;
     assert_eq!(
-        workspace::snapshot(&client)
-            .await
-            .unwrap()
+        focused
             .monitors
             .iter()
             .find(|m| m.focused)
@@ -222,163 +259,60 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
         Some(6),
         "silent placement must not follow the moved active window"
     );
-    assert!(
-        workspace::execute(
-            &client,
-            &workspace::close_pinned(&token, &target.address, target.pid, 6).unwrap()
-        )
-        .await
-        .is_err()
-    );
-    assert!(app.0.try_wait().unwrap().is_none());
+    assert!(rejects(&client, workspace::close_pinned(&token, address, pid, 6)).await);
+    assert!(!app.exited());
     for token in ["retained-ref", "acceptance-one-a", "acceptance-two-a"] {
-        workspace::execute(
-            &client,
-            &workspace::pin_window(token, &target.address, target.pid, 7).unwrap(),
-        )
-        .await
-        .unwrap();
+        run(&client, workspace::pin_window(token, address, pid, 7)).await;
     }
-    workspace::execute(
-        &client,
-        &workspace::release_prefix("acceptance-one-").unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        workspace::pinned_state(&client, "acceptance-one-a", &target.address, target.pid, 7)
-            .await
-            .unwrap(),
-        workspace::PinnedState::Lost
-    );
-    assert_eq!(
-        workspace::pinned_state(&client, "acceptance-two-a", &target.address, target.pid, 7)
-            .await
-            .unwrap(),
-        workspace::PinnedState::Present
-    );
-    assert_eq!(
-        workspace::pinned_state(&client, "retained-ref", &target.address, target.pid, 6)
-            .await
-            .unwrap(),
-        workspace::PinnedState::Moved
-    );
-    workspace::execute(
-        &client,
-        &workspace::release_window("acceptance-two-a").unwrap(),
-    )
-    .await
-    .unwrap();
-    workspace::execute(
-        &client,
-        &workspace::close_pinned(&token, &target.address, target.pid, 7).unwrap(),
-    )
-    .await
-    .unwrap();
-    let mut closed = false;
-    for _ in 0..100 {
-        if app.0.try_wait().unwrap().is_some() {
-            closed = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    run(&client, workspace::release_prefix("acceptance-one-")).await;
+    for (token, workspace, state) in [
+        ("acceptance-one-a", 7, PinnedState::Lost),
+        ("acceptance-two-a", 7, PinnedState::Present),
+        ("retained-ref", 6, PinnedState::Moved),
+    ] {
+        assert_eq!(pinned(&client, token, &target, workspace).await, state);
     }
-    assert!(closed, "normal close was not observed");
+    run(&client, workspace::release_window("acceptance-two-a")).await;
+    run(&client, workspace::close_pinned(&token, address, pid, 7)).await;
     assert!(
-        workspace::execute(
-            &client,
-            &workspace::close_pinned(&token, &target.address, target.pid, 7).unwrap()
-        )
-        .await
-        .is_err()
+        wait_exit(&mut app, Duration::from_millis(50)).await,
+        "normal close was not observed"
     );
+    assert!(rejects(&client, workspace::close_pinned(&token, address, pid, 7)).await);
     assert_eq!(
-        workspace::pinned_state(&client, "retained-ref", &target.address, target.pid, 7)
-            .await
-            .unwrap(),
-        workspace::PinnedState::Gone
+        pinned(&client, "retained-ref", &target, 7).await,
+        PinnedState::Gone
     );
-    let mut replacement = spawn(
-        &weston.join("bin/weston-flower"),
-        &[],
-        &root,
-        &display,
-        "replacement.log",
-    );
-    let mut candidate = None;
-    for _ in 0..100 {
-        candidate = workspace::snapshot(&client)
-            .await
-            .unwrap()
-            .windows
-            .into_iter()
-            .find(|w| w.pid == replacement.0.id() && w.mapped);
-        if candidate.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let candidate = candidate.expect("replacement did not map");
-    workspace::execute(
-        &client,
-        &workspace::replace_pinned(
-            "retained-ref",
-            &target.address,
-            &candidate,
-            7,
-            &monitor.name,
-        )
-        .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        workspace::pinned_state(
-            &client,
-            "retained-ref",
-            &candidate.address,
-            candidate.pid,
-            7
-        )
+
+    let mut replacement = flower("replacement.log");
+    let candidate = mapped_window(&client, &replacement, Duration::from_millis(20))
         .await
-        .unwrap(),
-        workspace::PinnedState::Present
-    );
-    workspace::execute(
+        .expect("replacement did not map");
+    run(
         &client,
-        &workspace::follow_window(&candidate.address, candidate.pid, 7, &monitor.name, 6).unwrap(),
+        workspace::replace_pinned("retained-ref", address, &candidate, 7, &monitor.name),
     )
-    .await
-    .unwrap();
+    .await;
+    assert_eq!(
+        pinned(&client, "retained-ref", &candidate, 7).await,
+        PinnedState::Present
+    );
+    let follow =
+        || workspace::follow_window(&candidate.address, candidate.pid, 7, &monitor.name, 6);
+    run(&client, follow()).await;
     assert!(
-        workspace::execute(
-            &client,
-            &workspace::follow_window(&candidate.address, candidate.pid, 7, &monitor.name, 6)
-                .unwrap()
-        )
-        .await
-        .is_err(),
+        rejects(&client, follow()).await,
         "stale follow intent must fail"
     );
-    workspace::execute(
+    run(
         &client,
-        &workspace::close_pinned("retained-ref", &candidate.address, candidate.pid, 7).unwrap(),
+        workspace::close_pinned("retained-ref", &candidate.address, candidate.pid, 7),
     )
-    .await
-    .unwrap();
-    for _ in 0..100 {
-        if replacement.0.try_wait().unwrap().is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(replacement.0.try_wait().unwrap().is_some());
-    workspace::execute(
-        &client,
-        &shelllist_hyprland::lua::focus_workspace(6, false).unwrap(),
-    )
-    .await
-    .unwrap();
+    .await;
+    wait_exit(&mut replacement, Duration::from_millis(20)).await;
+    assert!(replacement.exited());
+
+    run(&client, lua::focus_workspace(6, false)).await;
     assert_eq!(
         client
             .request_exact("output create headless")
@@ -387,52 +321,48 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
             .trim(),
         "ok"
     );
-    let mut snapshot = workspace::snapshot(&client).await.unwrap();
+    let mut snapshot_now = snapshot(&client).await;
     for _ in 0..50 {
-        if snapshot.monitors.len() >= 2 {
+        if snapshot_now.monitors.len() >= 2 {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
-        snapshot = workspace::snapshot(&client).await.unwrap();
+        snapshot_now = snapshot(&client).await;
     }
-    let other = snapshot
-        .monitors
-        .iter()
-        .find(|m| m.name != monitor.name)
-        .unwrap();
-    let source = snapshot
-        .monitors
-        .iter()
-        .find(|m| m.name == monitor.name)
-        .unwrap();
+    let monitor_named = |pick: &dyn Fn(&str) -> bool| {
+        snapshot_now
+            .monitors
+            .iter()
+            .find(|m| pick(&m.name))
+            .unwrap()
+    };
+    let other = monitor_named(&|name| name != monitor.name);
+    let source = monitor_named(&|name| name == monitor.name);
     assert!(
-        workspace::execute(
+        rejects(
             &client,
-            &workspace::focus_local(
+            workspace::focus_local(
                 &other.name,
                 other.active_workspace.id.unwrap(),
                 source.active_workspace.id.unwrap(),
                 true
             )
-            .unwrap()
         )
         .await
-        .is_err()
     );
-    let before_focus = snapshot
+    let before_focus = snapshot_now
         .monitors
         .iter()
         .find(|m| m.focused)
         .unwrap()
         .name
         .clone();
-    workspace::execute(
+    run(
         &client,
-        &workspace::focus_local(&other.name, other.active_workspace.id.unwrap(), 8, false).unwrap(),
+        workspace::focus_local(&other.name, other.active_workspace.id.unwrap(), 8, false),
     )
-    .await
-    .unwrap();
-    let after = workspace::snapshot(&client).await.unwrap();
+    .await;
+    let after = snapshot(&client).await;
     assert_eq!(
         after.monitors.iter().find(|m| m.focused).unwrap().name,
         before_focus
@@ -447,9 +377,10 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
             .id,
         Some(8)
     );
+
     // Real special workspaces must remain readable on 0.57, where id is absent.
     toggle_special(&client, "ipc-probe").await;
-    let special = workspace::snapshot(&client).await.unwrap();
+    let special = snapshot(&client).await;
     assert!(
         special
             .workspaces
@@ -457,40 +388,17 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
             .any(|w| w.id.is_none_or(|id| id < 0))
     );
     assert!(!client.work_areas().await.unwrap().is_empty());
-    let special_app = spawn(
-        &weston.join("bin/weston-flower"),
-        &[],
-        &root,
-        &display,
-        "special.log",
-    );
-    let mut window = None;
-    for _ in 0..100 {
-        window = workspace::snapshot(&client)
-            .await
-            .unwrap()
-            .windows
-            .into_iter()
-            .find(|w| w.pid == special_app.0.id() && w.mapped);
-        if window.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let window = window.expect("special application did not map");
-    workspace::execute(
+    let special_app = flower("special.log");
+    let window = mapped_window(&client, &special_app, Duration::from_millis(20))
+        .await
+        .expect("special application did not map");
+    run(&client, lua::move_window(&window.address, "6")).await;
+    run(
         &client,
-        &shelllist_hyprland::lua::move_window(&window.address, "6").unwrap(),
+        lua::move_window(&window.address, "special:ipc-probe"),
     )
-    .await
-    .unwrap();
-    workspace::execute(
-        &client,
-        &shelllist_hyprland::lua::move_window(&window.address, "special:ipc-probe").unwrap(),
-    )
-    .await
-    .unwrap();
-    let observed = workspace::snapshot(&client).await.unwrap();
+    .await;
+    let observed = snapshot(&client).await;
     let moved = observed
         .windows
         .iter()
@@ -503,19 +411,22 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match event_receiver.recv().await.unwrap() {
-                shelllist_hyprland::Event::Compositor(
-                    shelllist_hyprland::CompositorEvent::WindowMoved { workspace, .. },
-                ) if workspace.special => break,
-                shelllist_hyprland::Event::Compositor(
-                    shelllist_hyprland::CompositorEvent::Malformed { name, data },
-                ) => panic!("malformed live event {name}>>{data}"),
-                shelllist_hyprland::Event::Lagged => panic!("acceptance event capture overflowed"),
+                Event::Compositor(CompositorEvent::WindowMoved { workspace, .. })
+                    if workspace.special =>
+                {
+                    break;
+                }
+                Event::Compositor(CompositorEvent::Malformed { name, data }) => {
+                    panic!("malformed live event {name}>>{data}")
+                }
+                Event::Lagged => panic!("acceptance event capture overflowed"),
                 _ => {}
             }
         }
     })
     .await
     .unwrap();
+
     // Capture a real named regular workspace: 0.57 gives it an address but no id.
     toggle_special(&client, "ipc-probe").await;
     let raw_events = tokio::net::UnixStream::connect(
@@ -525,24 +436,18 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
     )
     .await
     .unwrap();
-    workspace::execute(
+    run(
         &client,
-        &shelllist_hyprland::lua::move_window(&window.address, "name:ipc-review").unwrap(),
+        lua::move_window(&window.address, "name:ipc-review"),
     )
-    .await
-    .unwrap();
-    workspace::execute(
-        &client,
-        &shelllist_hyprland::lua::focus_window(&window.address).unwrap(),
-    )
-    .await
-    .unwrap();
+    .await;
+    run(&client, lua::focus_window(&window.address)).await;
     let named = client.active_workspace().await.unwrap();
     assert_eq!(named.id, None);
     assert!(!named.special);
     assert_eq!(named.address.as_deref(), Some("ipc-review"));
     assert_eq!(named.selector().unwrap(), "name:ipc-review");
-    let observed = workspace::snapshot(&client).await.unwrap();
+    let observed = snapshot(&client).await;
     assert!(
         observed
             .workspaces
@@ -557,14 +462,22 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
     );
     assert!(!client.work_areas().await.unwrap().is_empty());
     assert!(
-        workspace::execute(
+        rejects(
             &client,
-            &workspace::pin_window("named-must-not-pin", &window.address, window.pid, 6).unwrap()
+            workspace::pin_window("named-must-not-pin", &window.address, window.pid, 6)
         )
         .await
-        .is_err()
     );
+    capture_named_state(&client, &root).await;
+    let moves = named_moves(raw_events, &named).await;
+    fs::write(root.join("named-events.txt"), moves.join("\n") + "\n").unwrap();
+    drop(event_receiver);
+    event_task.await.unwrap();
+}
+
+async fn capture_named_state(client: &Client, root: &Path) {
     let mut capture = serde_json::Map::new();
+    let json = |reply: String| serde_json::from_str::<serde_json::Value>(&reply).unwrap();
     for key in [
         "monitors",
         "workspaces",
@@ -573,53 +486,48 @@ async fn installed_compositor_rejects_moved_targets_and_normally_closes_matching
         "activewindow",
         "workspacerules",
     ] {
-        capture.insert(
-            key.into(),
-            serde_json::from_str::<serde_json::Value>(
-                &client.request_exact(&format!("j/{key}")).await.unwrap(),
-            )
-            .unwrap(),
-        );
+        let reply = client.request_exact(&format!("j/{key}")).await.unwrap();
+        capture.insert(key.into(), json(reply));
     }
-    capture.insert(
-        "gaps".into(),
-        serde_json::from_str(
-            &client
-                .request_exact("j/getoption general:gaps_out")
-                .await
-                .unwrap(),
-        )
-        .unwrap(),
-    );
+    let gaps = client
+        .request_exact("j/getoption general:gaps_out")
+        .await
+        .unwrap();
+    capture.insert("gaps".into(), json(gaps));
     fs::write(
         root.join("named.json"),
         serde_json::to_string_pretty(&capture).unwrap(),
     )
     .unwrap();
+}
+
+/// Both raw move events must name the id-less named workspace.
+async fn named_moves(
+    raw_events: tokio::net::UnixStream,
+    named: &workspace::WorkspaceRef,
+) -> Vec<String> {
     use tokio::io::AsyncBufReadExt;
     let mut raw_events = tokio::io::BufReader::new(raw_events).lines();
     let mut moves = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), async {
         while moves.len() < 2 {
             let line = raw_events.next_line().await.unwrap().unwrap();
-            if line.starts_with("movewindow>>") || line.starts_with("movewindowv2>>") {
-                let shelllist_hyprland::CompositorEvent::WindowMoved { workspace, .. } =
-                    shelllist_hyprland::CompositorEvent::parse(&line)
-                else {
-                    panic!("malformed live named move: {line}")
-                };
-                assert_eq!(workspace.id, None);
-                assert!(!workspace.special);
-                assert_eq!(workspace.address, named.address);
-                moves.push(line);
+            if !(line.starts_with("movewindow>>") || line.starts_with("movewindowv2>>")) {
+                continue;
             }
+            let CompositorEvent::WindowMoved { workspace, .. } = CompositorEvent::parse(&line)
+            else {
+                panic!("malformed live named move: {line}")
+            };
+            assert_eq!(workspace.id, None);
+            assert!(!workspace.special);
+            assert_eq!(workspace.address, named.address);
+            moves.push(line);
         }
     })
     .await
     .unwrap();
-    fs::write(root.join("named-events.txt"), moves.join("\n") + "\n").unwrap();
-    drop(event_receiver);
-    event_task.await.unwrap();
+    moves
 }
 
 // Acceptance-only API: a rename must fail this gate, not every production mutation.

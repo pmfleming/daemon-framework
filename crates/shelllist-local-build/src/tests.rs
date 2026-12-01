@@ -97,6 +97,38 @@ fn sources(paths: &[&Path]) -> Sources {
         })
         .collect()
 }
+/// Make the index list each path at three merge stages, as a real conflict does.
+fn conflict(root: &Path, paths: &[&str]) {
+    use std::io::Write;
+    let staged = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--stage"])
+        .args(paths)
+        .output()
+        .unwrap();
+    assert!(staged.status.success());
+    let mut index = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["update-index", "--index-info"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = index.stdin.take().unwrap();
+    for line in String::from_utf8(staged.stdout).unwrap().lines() {
+        let (fields, path) = line.split_once('\t').unwrap();
+        let mut fields = fields.split_whitespace();
+        let (mode, hash) = (fields.next().unwrap(), fields.next().unwrap());
+        writeln!(input, "0 {hash}\t{path}").unwrap();
+        for stage in 1..=3 {
+            writeln!(input, "{mode} {hash} {stage}\t{path}").unwrap();
+        }
+    }
+    drop(input);
+    assert!(index.wait().unwrap().success());
+}
+
 fn error_contains<T: std::fmt::Debug>(result: Result<T>, message: &str) {
     let error = format!("{:#}", result.unwrap_err());
     assert!(error.contains(message), "expected {message:?}, got {error}");
@@ -162,38 +194,9 @@ fn snapshots_capture_dirty_files_preserve_metadata_and_confine_symlinks() {
         symlink(target, root.join(name)).unwrap();
     }
     git(&root, &["add", "."]);
-    // A real conflicted index lists one worktree path at three merge stages.
-    // Snapshot it once, using the dirty worktree contents rather than any blob.
-    let staged = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["ls-files", "--stage", "dir/source", "source-link"])
-        .output()
-        .unwrap();
-    assert!(staged.status.success());
-    let staged = String::from_utf8(staged.stdout).unwrap();
-    let mut index = Command::new("git")
-        .arg("-C")
-        .arg(&root)
-        .args(["update-index", "--index-info"])
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write;
-        let mut input = index.stdin.take().unwrap();
-        for line in staged.lines() {
-            let (fields, path) = line.split_once('\t').unwrap();
-            let mut fields = fields.split_whitespace();
-            let mode = fields.next().unwrap();
-            let hash = fields.next().unwrap();
-            writeln!(input, "0 {hash}\t{path}").unwrap();
-            for stage in 1..=3 {
-                writeln!(input, "{mode} {hash} {stage}\t{path}").unwrap();
-            }
-        }
-    }
-    assert!(index.wait().unwrap().success());
+    // Snapshot a conflicted path once, using the dirty worktree contents
+    // rather than any blob.
+    conflict(&root, &["dir/source", "source-link"]);
     fs::write(root.join("dir/source"), "dirty").unwrap();
     fs::remove_file(root.join("deleted")).unwrap();
     fs::create_dir(root.join("target")).unwrap();
