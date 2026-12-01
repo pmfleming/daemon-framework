@@ -39,11 +39,12 @@ fn dispatch(expression: String) -> Lua {
         "local r=hl.dispatch({expression}); assert(r.ok,r.error)"
     ))
 }
+/// Hyprland numbers ordinary workspaces with positive 32-bit IDs.
+pub(crate) fn ordinary_workspace(id: i64) -> bool {
+    id > 0 && id <= i64::from(i32::MAX)
+}
 pub fn focus_workspace(id: i64, on_current_monitor: bool) -> Result<Lua> {
-    ensure!(
-        id > 0 && id <= i64::from(i32::MAX),
-        "invalid ordinary workspace"
-    );
+    ensure!(ordinary_workspace(id), "invalid ordinary workspace");
     let current = if on_current_monitor {
         ", on_current_monitor = true"
     } else {

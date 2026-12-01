@@ -410,7 +410,7 @@ pub fn select_local(
     materialize: bool,
 ) -> Result<Lua> {
     ensure!(
-        expected > 0 && destination > 0 && destination <= i32::MAX as i64,
+        expected > 0 && crate::lua::ordinary_workspace(destination),
         "invalid workspace"
     );
     let monitor = quote(monitor)?;
@@ -438,7 +438,7 @@ pub fn select_local(
 /// previously focused monitor/window within the same compositor event turn.
 pub fn focus_local(monitor: &str, expected: i64, destination: i64, follow: bool) -> Result<Lua> {
     ensure!(
-        expected > 0 && destination > 0 && destination <= i32::MAX as i64,
+        expected > 0 && crate::lua::ordinary_workspace(destination),
         "invalid workspace"
     );
     let monitor = quote(monitor)?;
@@ -454,7 +454,7 @@ pub fn focus_local(monitor: &str, expected: i64, destination: i64, follow: bool)
 
 pub fn guarded_move(address: &str, pid: u32, source: i64, destination: i64) -> Result<Lua> {
     ensure!(
-        destination > 0 && destination <= i32::MAX as i64,
+        crate::lua::ordinary_workspace(destination),
         "invalid destination"
     );
     let guard = window_guard(address, pid, source)?;
