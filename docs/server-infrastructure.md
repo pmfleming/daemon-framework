@@ -29,10 +29,17 @@ Use a new registry for a replacement connection or independent bus.
 
 ```rust,ignore
 let id = subscriptions.next_id("subscription");
-subscriptions.spawn_for_owner(
+let monitor = subscriptions.owner_monitor(emitter.connection());
+let watched = owner.to_string();
+let stop = async move {
+    if let Err(error) = monitor.wait(&watched).await {
+        tracing::warn!(%error, "ending owned task because owner monitoring failed");
+    }
+};
+subscriptions.spawn_until(
     id.clone(),
     Some(owner.to_string()),
-    emitter.connection(),
+    stop,
     forward_domain_events(receiver, emitter.clone(), id.clone()),
 )?;
 ```
@@ -47,9 +54,9 @@ aborting and joining registered workers.
 missing owner is a separate internal owner bucket. Whether missing caller identity
 is permitted remains daemon policy (Bluetooth and Clipboard reject it).
 
-`spawn_until` supports a non-D-Bus lifetime signal. `spawn_for_owner` additionally
-ends the task on monitor failure, logging the reason. It does not broadcast a
-private event on failure or replay accepted work.
+`spawn_until` takes the lifetime signal as `stop`: owner loss as above, or a
+non-D-Bus signal. Ending on monitor failure is the caller's choice; the
+registry does not broadcast a private event on failure or replay accepted work.
 
 The old manual `insert`/`remove` task lifecycle has been replaced by managed spawn.
 Callers should not retain a second registry or create their own start barrier.
