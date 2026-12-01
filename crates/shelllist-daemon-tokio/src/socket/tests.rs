@@ -583,6 +583,27 @@ fn basic_encoded_probe_matches_value_correlation() {
             "{response}"
         );
     }
+    // Shapes `json!` cannot produce: arrays where objects are expected, and
+    // duplicate keys (`Value` keeps the last one).
+    for text in [
+        r#"[{"subscription":{"id":"x"}}]"#,
+        r#"{"data":[{"id":"x"}]}"#,
+        r#"{"data":[{"subscription":{"id":"x"}}]}"#,
+        r#"{"data":{"subscription":["x"]}}"#,
+        r#"{"data":{"subscription":{"id":"a"},"subscription":{"id":"b"}}}"#,
+        r#"{"data":{"subscription":{"id":"a","id":"b"}}}"#,
+        r#"{"data":{"subscription":{"id":"a"}},"data":null}"#,
+        r#"{"data":null,"data":{"subscription":{"id":"late"}}}"#,
+        r#"{"d\u0061ta":{"subscription":{"id":"escaped-key"}}}"#,
+    ] {
+        let raw = RawValue::from_string(text.to_owned()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            BasicCorrelation.encoded_response_id(&raw),
+            BasicCorrelation.response_id(&value),
+            "{text}"
+        );
+    }
 }
 
 #[test]

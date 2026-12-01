@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, value::RawValue};
 use std::borrow::Cow;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -100,26 +100,20 @@ pub struct BasicCorrelation;
 
 impl CorrelationPolicy for BasicCorrelation {
     /// Same result as the default `response_id` (no operations, only
-    /// `/data/subscription/id`), without building a value tree.
+    /// `/data/subscription/id`), without building a value tree. Each level is
+    /// read as a JSON object only, last duplicate key winning, exactly like
+    /// `Value::pointer`: derived probe structs would also accept a JSON array
+    /// positionally (`{"data":[{"id":"x"}]}`) and reject duplicate keys.
     fn encoded_response_id(&self, response: &RawValue) -> Option<TrackedId> {
-        #[derive(Deserialize)]
-        struct Probe<'a> {
-            #[serde(borrow)]
-            data: Option<ProbeData<'a>>,
+        fn member<'a>(object: &'a RawValue, key: &str) -> Option<&'a RawValue> {
+            serde_json::from_str::<HashMap<Cow<'a, str>, &'a RawValue>>(object.get())
+                .ok()?
+                .remove(key)
         }
-        #[derive(Deserialize)]
-        struct ProbeData<'a> {
-            #[serde(borrow)]
-            subscription: Option<ProbeSubscription<'a>>,
-        }
-        #[derive(Deserialize)]
-        struct ProbeSubscription<'a> {
-            #[serde(borrow)]
-            id: Option<Cow<'a, str>>,
-        }
-        let probe: Probe<'_> = serde_json::from_str(response.get()).ok()?;
+        let subscription = member(member(response, "data")?, "subscription")?;
+        let id = serde_json::from_str::<Cow<'_, str>>(member(subscription, "id")?.get()).ok()?;
         Some(TrackedId {
-            id: probe.data?.subscription?.id?.into_owned(),
+            id: id.into_owned(),
             kind: TrackedKind::Subscription,
         })
     }
