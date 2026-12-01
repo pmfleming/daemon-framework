@@ -18,7 +18,7 @@ use std::{
     env,
     ffi::OsString,
     os::unix::fs::{FileTypeExt, MetadataExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -215,43 +215,40 @@ impl Client {
             "exact Hyprland request requires an instance signature"
         );
         let candidates = socket_candidates(&self.roots(), signature, socket).await;
-        match connect_candidates(&candidates).await {
-            Ok(connection) => Ok(connection),
-            Err(error) => {
-                // Diagnostic connections send no request and never rebind this client.
-                if let Some(configured) = signature {
-                    // A broken event socket alone does not prove the instance
-                    // vanished while its command socket still accepts peers.
-                    let counterpart = if socket == EVENT_SOCKET {
-                        COMMAND_SOCKET
-                    } else {
-                        EVENT_SOCKET
-                    };
-                    let exact =
-                        exact_socket_candidates(&self.roots(), configured, counterpart).await;
-                    if connect_candidates(&exact).await.is_ok() {
-                        return Err(error);
-                    }
-                    let others = socket_candidates(&self.roots(), None, socket)
-                        .await
-                        .into_iter()
-                        .filter(|p| {
-                            p.parent()
-                                .and_then(|p| p.file_name())
-                                .is_some_and(|v| v != configured)
-                        })
-                        .collect::<Vec<_>>();
-                    if let Ok((_, live)) = connect_candidates(&others).await {
-                        return Err(IpcError::SessionGone {
-                            configured: configured.into(),
-                            live,
-                        }
-                        .into());
-                    }
-                }
-                Err(error)
-            }
+        let error = match connect_candidates(&candidates).await {
+            Ok(connection) => return Ok(connection),
+            Err(error) => error,
+        };
+        // Diagnostic connections send no request and never rebind this client.
+        let gone = match signature {
+            Some(configured) => self.session_gone(configured, socket).await,
+            None => None,
+        };
+        Err(gone.map_or(error, Into::into))
+    }
+
+    /// The configured instance is gone when neither of its sockets accepts a
+    /// peer while another instance does.
+    async fn session_gone(&self, configured: &str, socket: &str) -> Option<IpcError> {
+        // A broken event socket alone does not prove the instance vanished
+        // while its command socket still accepts peers.
+        let counterpart = if socket == EVENT_SOCKET {
+            COMMAND_SOCKET
+        } else {
+            EVENT_SOCKET
+        };
+        let roots = self.roots();
+        let exact = exact_socket_candidates(&roots, configured, counterpart).await;
+        if connect_candidates(&exact).await.is_ok() {
+            return None;
         }
+        let mut others = socket_candidates(&roots, None, socket).await;
+        others.retain(|path| instance_dir(path).is_some_and(|name| name != configured));
+        let (_, live) = connect_candidates(&others).await.ok()?;
+        Some(IpcError::SessionGone {
+            configured: configured.into(),
+            live,
+        })
     }
 
     fn roots(&self) -> Vec<PathBuf> {
@@ -334,6 +331,10 @@ fn validate_peer(stream: UnixStream, uid: u32) -> Result<UnixStream> {
     Ok(stream)
 }
 
+fn instance_dir(socket: &Path) -> Option<&std::ffi::OsStr> {
+    socket.parent()?.file_name()
+}
+
 async fn connect_candidates(candidates: &[PathBuf]) -> Result<(UnixStream, String)> {
     let mut last_error = None;
     for socket in candidates {
@@ -343,9 +344,7 @@ async fn connect_candidates(candidates: &[PathBuf]) -> Result<(UnixStream, Strin
             .and_then(|stream| validate_peer(stream, rustix::process::geteuid().as_raw()));
         match connection {
             Ok(stream) => {
-                let instance = socket
-                    .parent()
-                    .and_then(|p| p.file_name())
+                let instance = instance_dir(socket)
                     .and_then(|v| v.to_str())
                     .context("invalid instance socket path")?;
                 return Ok((stream, instance.to_owned()));
@@ -379,14 +378,8 @@ async fn reconnect_events(
     let mut last_connect_error = None;
     let mut delay = RECONNECT_MIN;
     loop {
-        match client
-            .connect_before(
-                EVENT_SOCKET,
-                false,
-                time::Instant::now() + client.ipc_timeout,
-            )
-            .await
-        {
+        let deadline = time::Instant::now() + client.ipc_timeout;
+        match client.connect_before(EVENT_SOCKET, false, deadline).await {
             Ok((stream, instance)) => {
                 last_connect_error = None;
                 if forward_events(stream, instance, sender).await? {
@@ -394,21 +387,15 @@ async fn reconnect_events(
                 }
             }
             Err(error) => {
-                if let Some(IpcError::SessionGone { configured, live }) =
-                    error.downcast_ref::<IpcError>()
-                {
-                    sender
-                        .send(Event::SessionGone {
-                            configured: configured.clone(),
-                            live: live.clone(),
-                        })
-                        .await?;
-                    return Ok(());
+                if let Some(IpcError::SessionGone { configured, live }) = error.downcast_ref() {
+                    let (configured, live) = (configured.clone(), live.clone());
+                    return sender.send(Event::SessionGone { configured, live }).await;
                 }
+                // Report each distinct failure once, not every retry.
                 let cause = format!("{error:#}");
                 if last_connect_error.as_ref() != Some(&cause) {
-                    sender.send(Event::ConnectFailed(cause.clone())).await?;
-                    last_connect_error = Some(cause);
+                    last_connect_error = Some(cause.clone());
+                    sender.send(Event::ConnectFailed(cause)).await?;
                 }
             }
         }
@@ -428,23 +415,7 @@ async fn forward_events(
     let started = time::Instant::now();
     let mut received = false;
     let cause = loop {
-        // Keep the same read future alive while delivering pending loss. Dropping
-        // read_until midway could otherwise discard an unterminated frame.
-        let read = read_event(&mut reader);
-        tokio::pin!(read);
-        let result = if lagged {
-            tokio::select! {
-                result = &mut read => result,
-                permit = sender.reserve() => {
-                    permit.map_err(|_| mpsc::error::SendError(Event::Lagged))?.send(Event::Lagged);
-                    lagged = false;
-                    read.await
-                }
-            }
-        } else {
-            read.await
-        };
-        match result {
+        match read_delivering_loss(&mut reader, sender, &mut lagged).await? {
             Ok(Some(line)) => {
                 received = true;
                 if lagged && !try_send_event(sender, Event::Lagged)? {
@@ -461,6 +432,28 @@ async fn forward_events(
     }
     sender.send(Event::Disconnected(cause)).await?;
     Ok(received || started.elapsed() >= RECONNECT_MIN)
+}
+
+/// Read the next frame. While loss is pending, deliver `Lagged` as soon as the
+/// receiver has room, keeping the same read future alive: dropping
+/// read_until midway could otherwise discard an unterminated frame.
+async fn read_delivering_loss(
+    reader: &mut (impl AsyncBufRead + Unpin),
+    sender: &mpsc::Sender<Event>,
+    lagged: &mut bool,
+) -> Result<Result<Option<String>>, mpsc::error::SendError<Event>> {
+    let read = read_event(reader);
+    tokio::pin!(read);
+    if *lagged {
+        tokio::select! {
+            result = &mut read => return Ok(result),
+            permit = sender.reserve() => {
+                permit.map_err(|_| mpsc::error::SendError(Event::Lagged))?.send(Event::Lagged);
+                *lagged = false;
+            }
+        }
+    }
+    Ok(read.await)
 }
 
 // A full event queue signals loss; closure ends forwarding with the original
@@ -500,21 +493,23 @@ async fn read_event(reader: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<S
     Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+/// The command may already have run: its outcome is unknown, never replayable.
+fn outcome_unknown(error: std::io::Error) -> anyhow::Error {
+    anyhow::Error::new(IpcError::OutcomeUnknown).context(error)
+}
+
 async fn request_socket(mut stream: UnixStream, command: &str) -> Result<String> {
     stream
         .write_all(command.as_bytes())
         .await
-        .map_err(|error| anyhow::Error::new(IpcError::OutcomeUnknown).context(error))?;
-    stream
-        .shutdown()
-        .await
-        .map_err(|error| anyhow::Error::new(IpcError::OutcomeUnknown).context(error))?;
+        .map_err(outcome_unknown)?;
+    stream.shutdown().await.map_err(outcome_unknown)?;
     let mut response = Vec::new();
     stream
         .take(MAX_REPLY_BYTES + 1)
         .read_to_end(&mut response)
         .await
-        .map_err(|error| anyhow::Error::new(IpcError::OutcomeUnknown).context(error))?;
+        .map_err(outcome_unknown)?;
     if response.len() as u64 > MAX_REPLY_BYTES {
         return Err(anyhow::Error::new(IpcError::InvalidReply)
             .context("Hyprland reply is too large; command outcome unknown"));

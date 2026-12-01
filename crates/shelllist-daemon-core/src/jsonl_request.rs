@@ -169,23 +169,37 @@ impl Fields {
         }
         Ok(())
     }
+
+    fn into_request<E: de::Error>(self, op: Op) -> Result<ClientRequest, E> {
+        let required = |value: Option<String>, field: Field| {
+            value.ok_or_else(|| E::missing_field(field.name()))
+        };
+        let id = required(self.id, Field::Id)?;
+        Ok(match op {
+            Op::Call => ClientRequest::Call {
+                id,
+                method: required(self.method, Field::Method)?,
+                params: self.params.unwrap_or_else(|| RawValue::NULL.to_owned()),
+            },
+            Op::Subscribe => ClientRequest::Subscribe {
+                id,
+                streams: self.streams.unwrap_or_default(),
+            },
+            Op::Cancel => ClientRequest::Cancel {
+                id,
+                request_id: required(self.request_id, Field::RequestId)?,
+            },
+            Op::Release => ClientRequest::Release { id },
+            Op::Shutdown => ClientRequest::Shutdown { id },
+        })
+    }
 }
 
 fn request<E: de::Error>(fields: Vec<(Field, Box<RawValue>)>) -> Result<ClientRequest, E> {
-    let mut op = None;
-    for (field, raw) in &fields {
-        if *field == Field::Op {
-            if op.is_some() {
-                return Err(E::duplicate_field("op"));
-            }
-            op = Some(decode_op(raw)?);
-        }
-    }
-    let op: Op = op.ok_or_else(|| E::missing_field("op"))?;
-    let wanted = op.fields();
+    let op = find_op(&fields)?;
     let mut values = Fields::default();
     for (field, raw) in fields {
-        if !wanted.contains(&field) {
+        if !op.fields().contains(&field) {
             continue;
         }
         if values.is_set(field) {
@@ -193,26 +207,18 @@ fn request<E: de::Error>(fields: Vec<(Field, Box<RawValue>)>) -> Result<ClientRe
         }
         values.take(field, raw)?;
     }
-    let required =
-        |value: Option<String>, field: Field| value.ok_or_else(|| E::missing_field(field.name()));
-    let id = required(values.id, Field::Id)?;
-    Ok(match op {
-        Op::Call => ClientRequest::Call {
-            id,
-            method: required(values.method, Field::Method)?,
-            params: values.params.unwrap_or_else(|| RawValue::NULL.to_owned()),
-        },
-        Op::Subscribe => ClientRequest::Subscribe {
-            id,
-            streams: values.streams.unwrap_or_default(),
-        },
-        Op::Cancel => ClientRequest::Cancel {
-            id,
-            request_id: required(values.request_id, Field::RequestId)?,
-        },
-        Op::Release => ClientRequest::Release { id },
-        Op::Shutdown => ClientRequest::Shutdown { id },
-    })
+    values.into_request(op)
+}
+
+/// The operation tag, which decides the fields that the rest may contain.
+fn find_op<E: de::Error>(fields: &[(Field, Box<RawValue>)]) -> Result<Op, E> {
+    let mut tags = fields.iter().filter(|(field, _)| *field == Field::Op);
+    let (_, raw) = tags.next().ok_or_else(|| E::missing_field("op"))?;
+    let op = decode_op(raw)?;
+    match tags.next() {
+        Some(_) => Err(E::duplicate_field("op")),
+        None => Ok(op),
+    }
 }
 
 /// A tag accepts a variant name or index, like a derived variant identifier.

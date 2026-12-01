@@ -42,6 +42,24 @@ pub(super) async fn bind(runtime: &Path, name: &str) -> Result<JsonlListener> {
         "invalid socket name"
     );
     let uid = rustix::process::geteuid().as_raw();
+    check_runtime(runtime, uid)?;
+    let lock = lock_name(runtime, name, uid)?;
+    let path = runtime.join(format!("{name}.sock"));
+    remove_stale_socket(&path, uid).await?;
+    let listener = UnixListener::bind(&path).context("bind JSONL socket")?;
+    let meta = fs::symlink_metadata(&path)?;
+    let owned = JsonlListener {
+        listener,
+        path,
+        identity: (meta.dev(), meta.ino()),
+        uid,
+        lock,
+    };
+    fs::set_permissions(owned.path(), fs::Permissions::from_mode(0o700))?;
+    Ok(owned)
+}
+
+fn check_runtime(runtime: &Path, uid: u32) -> Result<()> {
     let metadata = fs::symlink_metadata(runtime).context("inspect runtime directory")?;
     ensure!(
         runtime.is_absolute()
@@ -52,6 +70,11 @@ pub(super) async fn bind(runtime: &Path, name: &str) -> Result<JsonlListener> {
             && metadata.mode() & 0o777 == 0o700,
         "runtime directory must be owned by this uid, canonical and mode 0700"
     );
+    Ok(())
+}
+
+/// One exclusive, never-unlinked lock file per socket name.
+fn lock_name(runtime: &Path, name: &str, uid: u32) -> Result<File> {
     let lock: File = open(
         runtime.join(format!(".{name}.sock.lock")),
         OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -65,39 +88,31 @@ pub(super) async fn bind(runtime: &Path, name: &str) -> Result<JsonlListener> {
     );
     flock(&lock, FlockOperation::NonBlockingLockExclusive)
         .context("socket listener already owned")?;
-    let path = runtime.join(format!("{name}.sock"));
-    match fs::symlink_metadata(&path) {
-        Ok(meta) => {
-            ensure!(
-                meta.file_type().is_socket() && meta.uid() == uid,
-                "refusing to replace non-socket or foreign socket"
-            );
-            match tokio::time::timeout(Duration::from_millis(200), UnixStream::connect(&path)).await
-            {
-                Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
-                _ => anyhow::bail!("refusing to replace a live or unresponsive socket"),
-            }
-            let current = fs::symlink_metadata(&path)?;
-            ensure!(
-                (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
-                "socket changed during stale check"
-            );
-            fs::remove_file(&path)?;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    Ok(lock)
+}
+
+/// Unlink only our own socket that refuses connections and did not change
+/// while it was probed.
+async fn remove_stale_socket(path: &Path, uid: u32) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
-    }
-    let listener = UnixListener::bind(&path).context("bind JSONL socket")?;
-    let meta = fs::symlink_metadata(&path)?;
-    let owned = JsonlListener {
-        listener,
-        path,
-        identity: (meta.dev(), meta.ino()),
-        uid,
-        lock,
     };
-    fs::set_permissions(owned.path(), fs::Permissions::from_mode(0o700))?;
-    Ok(owned)
+    ensure!(
+        meta.file_type().is_socket() && meta.uid() == uid,
+        "refusing to replace non-socket or foreign socket"
+    );
+    match tokio::time::timeout(Duration::from_millis(200), UnixStream::connect(path)).await {
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {}
+        _ => anyhow::bail!("refusing to replace a live or unresponsive socket"),
+    }
+    let current = fs::symlink_metadata(path)?;
+    ensure!(
+        (meta.dev(), meta.ino()) == (current.dev(), current.ino()),
+        "socket changed during stale check"
+    );
+    Ok(fs::remove_file(path)?)
 }
 
 #[cfg(test)]

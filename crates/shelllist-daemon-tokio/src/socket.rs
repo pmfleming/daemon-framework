@@ -291,9 +291,14 @@ impl JsonlListener {
         P: CorrelationPolicy + Clone,
     {
         config.validate()?;
-        let capacity = Arc::new(Semaphore::new(config.max_connections));
-        let abandoned = AbandonedWork::new(config.max_abandoned_requests);
-        let (stopping, _) = watch::channel(false);
+        let shared = Accepting {
+            capacity: Arc::new(Semaphore::new(config.max_connections)),
+            abandoned: AbandonedWork::new(config.max_abandoned_requests),
+            stopping: watch::channel(false).0,
+            service,
+            policy,
+            config,
+        };
         let mut connections = JoinSet::new();
         let mut accept_backoff = ACCEPT_BACKOFF_INITIAL;
         tokio::pin!(shutdown);
@@ -304,46 +309,69 @@ impl JsonlListener {
                 Some(result) = connections.join_next(), if !connections.is_empty() => {
                     if let Err(error) = result { tracing::warn!(%error, "socket connection task failed"); }
                 }
-                accepted = self.listener.accept() => {
-                    let (stream, _) = match accepted {
-                        Ok(pair) => {
-                            accept_backoff = ACCEPT_BACKOFF_INITIAL;
-                            pair
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, _)) => {
+                        accept_backoff = ACCEPT_BACKOFF_INITIAL;
+                        shared.spawn(stream, self.uid, &mut connections);
+                    }
+                    // Running out of descriptors or memory is temporary; retiring
+                    // the listener would take the whole daemon down with it.
+                    Err(error) if transient_accept_error(&error) => {
+                        tracing::warn!(%error, backoff_ms = crate::abandoned::millis(accept_backoff), "socket accept failed; retrying");
+                        tokio::select! {
+                            biased;
+                            () = &mut shutdown => break Ok(()),
+                            () = tokio::time::sleep(accept_backoff) => {}
                         }
-                        // Running out of descriptors or memory is temporary; retiring
-                        // the listener would take the whole daemon down with it.
-                        Err(error) if transient_accept_error(&error) => {
-                            tracing::warn!(%error, backoff_ms = accept_backoff.as_millis() as u64, "socket accept failed; retrying");
-                            tokio::select! {
-                                biased;
-                                () = &mut shutdown => break Ok(()),
-                                () = tokio::time::sleep(accept_backoff) => {}
-                            }
-                            accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_MAXIMUM);
-                            continue;
-                        }
-                        Err(error) => break Err(error.into()),
-                    };
-                    // Check credentials before reading a byte, even in a private directory.
-                    if stream.peer_cred().ok().map(|c| c.uid()) != Some(self.uid) { continue; }
-                    let Ok(permit) = capacity.clone().try_acquire_owned() else {
-                        tracing::warn!(limit = config.max_connections, "rejecting socket connection: connection limit reached");
-                        continue;
-                    };
-                    let (service, policy, config, stop) = (service.clone(), policy.clone(), config.clone(), stopping.subscribe());
-                    let abandoned = abandoned.clone();
-                    connections.spawn(async move {
-                        let _permit = permit;
-                        if let Err(error) = connection(stream, service, policy, config, abandoned, stop).await {
-                            tracing::warn!(error = %format_args!("{error:#}"), "JSONL socket connection closed on error");
-                        }
-                    });
+                        accept_backoff = (accept_backoff * 2).min(ACCEPT_BACKOFF_MAXIMUM);
+                    }
+                    Err(error) => break Err(error.into()),
                 }
             }
         };
-        stopping.send_replace(true);
+        shared.stopping.send_replace(true);
         while connections.join_next().await.is_some() {}
         result
+    }
+}
+
+/// Listener-wide state that every accepted connection shares.
+struct Accepting<S, P> {
+    service: Arc<S>,
+    policy: P,
+    config: JsonlSocketConfig,
+    capacity: Arc<Semaphore>,
+    abandoned: Arc<AbandonedWork>,
+    stopping: watch::Sender<bool>,
+}
+
+impl<S: LocalJsonlService, P: CorrelationPolicy + Clone> Accepting<S, P> {
+    fn spawn(&self, stream: UnixStream, uid: u32, connections: &mut JoinSet<()>) {
+        // Check credentials before reading a byte, even in a private directory.
+        if stream.peer_cred().ok().map(|c| c.uid()) != Some(uid) {
+            return;
+        }
+        let Ok(permit) = self.capacity.clone().try_acquire_owned() else {
+            tracing::warn!(
+                limit = self.config.max_connections,
+                "rejecting socket connection: connection limit reached"
+            );
+            return;
+        };
+        let connection = connection(
+            stream,
+            self.service.clone(),
+            self.policy.clone(),
+            self.config.clone(),
+            self.abandoned.clone(),
+            self.stopping.subscribe(),
+        );
+        connections.spawn(async move {
+            let _permit = permit;
+            if let Err(error) = connection.await {
+                tracing::warn!(error = %format_args!("{error:#}"), "JSONL socket connection closed on error");
+            }
+        });
     }
 }
 
@@ -583,6 +611,9 @@ async fn bounded_disconnect<S: LocalJsonlService>(
     }
 }
 
+/// A dispatched reply and the request ID a successful Cancel retired.
+type DispatchReply = (JsonPayload, Option<String>);
+
 // A reply waiter may end while accepted work keeps its admission and lifetime.
 async fn execute_request<S: LocalJsonlService>(
     service: Arc<S>,
@@ -594,19 +625,11 @@ async fn execute_request<S: LocalJsonlService>(
     let ClientMessage { request, route } = message;
     let id = request_id(&request).to_owned();
     let control = !matches!(request, ClientRequest::Call { .. });
-    let operation = match &request {
-        ClientRequest::Call { method, .. } => method.clone(),
-        ClientRequest::Subscribe { .. } => "subscribe".into(),
-        ClientRequest::Cancel { .. } => "cancel".into(),
-        ClientRequest::Release { .. } => "release".into(),
-        ClientRequest::Shutdown { .. } => "shutdown".into(),
-    };
+    let operation = request_operation(&request);
     // Admission covers the work AND its undelivered reply: a client that keeps
     // sending while reading slowly must hit the in-flight limit, not grow a
     // backlog of finished replies waiting for output space.
     let permit = Arc::new(permit);
-    let work_permit = permit.clone();
-    let work_session = session.clone();
     // Only Release reads routing metadata during dispatch. Keep the original
     // address with the waiter so success and timeout replies remain addressed.
     let work_route = route
@@ -620,42 +643,17 @@ async fn execute_request<S: LocalJsonlService>(
         session.owner.clone(),
         Some(limits.abandoned.clone()),
     );
-    let work_ticket = ticket.clone();
-    let RequestLimits {
-        budget,
-        disconnect_timeout,
-        abandoned,
-    } = limits;
+    let budget = limits.budget;
     // Dropping a JoinHandle detaches; it never claims effects rolled back.
-    let mut work = tokio::spawn(async move {
-        let _permit = work_permit;
-        let (result, settled) = run_reporting(
-            &work_ticket,
-            "socket request",
-            dispatch(service.as_ref(), &work_session, request, work_route),
-        )
-        .await;
-        let result = if settled.was_detached() {
-            // Nobody waits for this reply any more. It still names the ID that
-            // early events of this work carry: let the writer drop those.
-            if let Ok((payload, _)) = result
-                && !work_session.output.is_closed()
-            {
-                let _ = work_session
-                    .output
-                    .send(OutputCommand::Abandoned(payload))
-                    .await;
-            }
-            None
-        } else {
-            Some(result)
-        };
-        drop(settled);
-        if work_session.is_closed() {
-            bounded_disconnect(service, work_session, disconnect_timeout, abandoned).await;
-        }
-        result
-    });
+    let mut work = tokio::spawn(run_accepted(
+        service,
+        session.clone(),
+        request,
+        work_route,
+        ticket.clone(),
+        permit.clone(),
+        limits,
+    ));
     // Connection teardown aborts this waiter; the guard records live work.
     let _detach = DetachOnDrop {
         ticket: ticket.clone(),
@@ -668,15 +666,7 @@ async fn execute_request<S: LocalJsonlService>(
         Err(_) if !ticket.detach("reply deadline") => Some((&mut work).await),
         Err(_) => None,
     };
-    let outcome = match joined {
-        Some(Ok(Some(Ok(reply)))) => Ok(reply),
-        Some(Ok(Some(Err(error)))) => Err(Some(format!("{error:#}"))),
-        Some(Ok(None)) => Err(Some("reply abandoned".to_owned())),
-        Some(Err(error)) => Err(Some(format!("request task failed: {error}"))),
-        // Detaching already logged the deadline with the work's age.
-        None => Err(None),
-    };
-    let command = match outcome {
+    let command = match waited_outcome(joined) {
         Ok((JsonPayload::Value(value), cancelled)) => {
             response_command(id, Ok(value), cancelled, route)
         }
@@ -686,17 +676,7 @@ async fn execute_request<S: LocalJsonlService>(
             route,
         },
         Err(reason) => {
-            if control {
-                // Owner loss is the only cleanup that cannot itself fail, so an
-                // unknown control outcome retires the session. Say why.
-                let reason =
-                    reason.unwrap_or_else(|| format!("no reply within {}ms", budget.as_millis()));
-                tracing::warn!(request = %id, %operation, owner = session.owner(), %reason, "closing socket session after a failed control request");
-                session.close();
-            } else if let Some(reason) = reason {
-                // The client only learns the outcome is unknown; keep the cause.
-                tracing::warn!(request = %id, %operation, owner = session.owner(), %reason, "socket request reply unavailable");
-            }
+            report_unavailable(&session, &id, &operation, control, budget, reason);
             OutputCommand::RequestError {
                 id,
                 route,
@@ -708,6 +688,95 @@ async fn execute_request<S: LocalJsonlService>(
     };
     let _ = session.output.send(command).await;
     drop(permit);
+}
+
+/// Accepted work: dispatches under its own admission, and answers `None` when
+/// the waiter detached and nobody waits for the reply any more.
+async fn run_accepted<S: LocalJsonlService>(
+    service: Arc<S>,
+    session: SocketSession,
+    request: ClientRequest,
+    route: Option<shelllist_daemon_core::ClientRoute>,
+    ticket: WorkTicket,
+    permit: Arc<OwnedSemaphorePermit>,
+    limits: RequestLimits,
+) -> Option<Result<DispatchReply>> {
+    let _permit = permit;
+    let (result, settled) = run_reporting(
+        &ticket,
+        "socket request",
+        dispatch(service.as_ref(), &session, request, route),
+    )
+    .await;
+    let result = if settled.was_detached() {
+        // It still names the ID that early events of this work carry: let the
+        // writer drop those.
+        if let Ok((payload, _)) = result
+            && !session.output.is_closed()
+        {
+            let _ = session.output.send(OutputCommand::Abandoned(payload)).await;
+        }
+        None
+    } else {
+        Some(result)
+    };
+    drop(settled);
+    if session.is_closed() {
+        bounded_disconnect(
+            service,
+            session,
+            limits.disconnect_timeout,
+            limits.abandoned,
+        )
+        .await;
+    }
+    result
+}
+
+/// The reply, or why it is unavailable; `None` when detaching already logged
+/// the deadline with the work's age.
+fn waited_outcome(
+    joined: Option<std::result::Result<Option<Result<DispatchReply>>, tokio::task::JoinError>>,
+) -> std::result::Result<DispatchReply, Option<String>> {
+    match joined {
+        Some(Ok(Some(Ok(reply)))) => Ok(reply),
+        Some(Ok(Some(Err(error)))) => Err(Some(format!("{error:#}"))),
+        Some(Ok(None)) => Err(Some("reply abandoned".to_owned())),
+        Some(Err(error)) => Err(Some(format!("request task failed: {error}"))),
+        None => Err(None),
+    }
+}
+
+/// Log why a reply is unavailable and retire the session after a failed
+/// control request. `reason` is `None` when detaching already logged it.
+fn report_unavailable(
+    session: &SocketSession,
+    id: &str,
+    operation: &str,
+    control: bool,
+    budget: Duration,
+    reason: Option<String>,
+) {
+    if control {
+        // Owner loss is the only cleanup that cannot itself fail, so an
+        // unknown control outcome retires the session. Say why.
+        let reason = reason.unwrap_or_else(|| format!("no reply within {}ms", budget.as_millis()));
+        tracing::warn!(request = %id, %operation, owner = session.owner(), %reason, "closing socket session after a failed control request");
+        session.close();
+    } else if let Some(reason) = reason {
+        // The client only learns the outcome is unknown; keep the cause.
+        tracing::warn!(request = %id, %operation, owner = session.owner(), %reason, "socket request reply unavailable");
+    }
+}
+
+fn request_operation(request: &ClientRequest) -> String {
+    match request {
+        ClientRequest::Call { method, .. } => method.clone(),
+        ClientRequest::Subscribe { .. } => "subscribe".into(),
+        ClientRequest::Cancel { .. } => "cancel".into(),
+        ClientRequest::Release { .. } => "release".into(),
+        ClientRequest::Shutdown { .. } => "shutdown".into(),
+    }
 }
 
 fn request_id(request: &ClientRequest) -> &str {

@@ -42,109 +42,92 @@ pub enum CompositorEvent {
     },
 }
 
+/// Payload-free notifications: every listed name maps to one identity-free
+/// event. Payload-validated names are handled by `CompositorEvent::known`.
+static NOTIFICATIONS: &[(&str, CompositorEvent)] = &[
+    ("workspace", CompositorEvent::WorkspaceChanged),
+    ("workspacev2", CompositorEvent::WorkspaceChanged),
+    ("createworkspace", CompositorEvent::WorkspaceCreated),
+    ("createworkspacev2", CompositorEvent::WorkspaceCreated),
+    ("destroyworkspace", CompositorEvent::WorkspaceDestroyed),
+    ("destroyworkspacev2", CompositorEvent::WorkspaceDestroyed),
+    ("moveworkspace", CompositorEvent::WorkspaceMoved),
+    ("moveworkspacev2", CompositorEvent::WorkspaceMoved),
+    ("renameworkspace", CompositorEvent::WorkspaceRenamed),
+    ("activespecial", CompositorEvent::SpecialWorkspaceChanged),
+    ("activespecialv2", CompositorEvent::SpecialWorkspaceChanged),
+    ("focusedmon", CompositorEvent::FocusedMonitorChanged),
+    ("focusedmonv2", CompositorEvent::FocusedMonitorChanged),
+    ("monitoradded", CompositorEvent::MonitorAdded),
+    ("monitoraddedv2", CompositorEvent::MonitorAdded),
+    ("monitorremoved", CompositorEvent::MonitorRemoved),
+    ("monitorremovedv2", CompositorEvent::MonitorRemoved),
+    ("activewindow", CompositorEvent::ActiveWindowChanged),
+    ("urgent", CompositorEvent::WindowUrgent),
+    ("fullscreen", CompositorEvent::FullscreenChanged),
+    ("changefloatingmode", CompositorEvent::FloatingChanged),
+    ("pin", CompositorEvent::WindowPinned),
+    ("togglegroup", CompositorEvent::GroupToggled),
+    ("moveintogroup", CompositorEvent::WindowEnteredGroup),
+    ("moveoutofgroup", CompositorEvent::WindowLeftGroup),
+    ("openlayer", CompositorEvent::LayerOpened),
+    ("closelayer", CompositorEvent::LayerClosed),
+    ("configreloaded", CompositorEvent::ConfigReloaded),
+];
+
 impl CompositorEvent {
     pub fn parse(line: &str) -> Self {
-        let (name, data) = line.split_once(">>").unwrap_or((line, ""));
-        // Keep validation fallible until one common malformed-payload boundary.
-        let parsed = (|| {
-            Some(match name {
-                "workspace" | "workspacev2" => Self::WorkspaceChanged,
-                "createworkspace" | "createworkspacev2" => Self::WorkspaceCreated,
-                "destroyworkspace" | "destroyworkspacev2" => Self::WorkspaceDestroyed,
-                "moveworkspace" | "moveworkspacev2" => Self::WorkspaceMoved,
-                "renameworkspace" => Self::WorkspaceRenamed,
-                "activespecial" | "activespecialv2" => Self::SpecialWorkspaceChanged,
-                "focusedmon" | "focusedmonv2" => Self::FocusedMonitorChanged,
-                "monitoradded" | "monitoraddedv2" => Self::MonitorAdded,
-                "monitorremoved" | "monitorremovedv2" => Self::MonitorRemoved,
-                "openwindow" => {
-                    let mut fields = data.splitn(4, ',');
-                    return fields
-                        .next()
-                        .and_then(WindowAddress::from_digits)
-                        .and(fields.nth(2))
-                        .map(|_| Self::WindowOpened);
-                }
-                "closewindow" => {
-                    return WindowAddress::from_digits(data).map(|_| Self::WindowClosed);
-                }
-                "movewindow" | "movewindowv2" => {
-                    let mut fields = data.splitn(if name.ends_with("v2") { 3 } else { 2 }, ',');
-                    let address = fields.next().and_then(WindowAddress::from_digits)?;
-                    let identity = fields.next().filter(|v| !v.is_empty())?;
-                    let display = if name.ends_with("v2") {
-                        fields.next()?
-                    } else {
-                        identity
-                    };
-                    let special = identity.starts_with("special:");
-                    let number = identity.parse::<i64>().ok();
-                    let id = number.filter(|id| *id > 0);
-                    if identity == "special:"
-                        || number.is_some_and(|id| id <= 0)
-                        || (identity.bytes().all(|byte| byte.is_ascii_digit()) && id.is_none())
-                    {
-                        return None;
-                    }
-                    Self::WindowMoved {
-                        address,
-                        workspace: WorkspaceRef {
-                            id,
-                            address: Some(identity.into()),
-                            name: display.into(),
-                            special,
-                        },
-                    }
-                }
-                "activewindow" => Self::ActiveWindowChanged,
-                "activewindowv2" => {
-                    if !data.is_empty() {
-                        WindowAddress::from_digits(data)?;
-                    }
-                    Self::ActiveWindowChanged
-                }
-                "windowtitle" => {
-                    return WindowAddress::from_digits(data).map(|_| Self::WindowTitleChanged);
-                }
-                "windowtitlev2" => {
-                    return data
-                        .split_once(',')
-                        .and_then(|(address, _)| WindowAddress::from_digits(address))
-                        .map(|_| Self::WindowTitleChanged);
-                }
-                "urgent" => Self::WindowUrgent,
-                "fullscreen" => Self::FullscreenChanged,
-                "changefloatingmode" => Self::FloatingChanged,
-                "pin" => Self::WindowPinned,
-                "togglegroup" => Self::GroupToggled,
-                "moveintogroup" => Self::WindowEnteredGroup,
-                "moveoutofgroup" => Self::WindowLeftGroup,
-                "openlayer" => Self::LayerOpened,
-                "closelayer" => Self::LayerClosed,
-                "configreloaded" => Self::ConfigReloaded,
-                "changeworkspaceid" => {
-                    return data
-                        .split_once(',')
-                        .filter(|(old, new)| {
-                            [old, new]
-                                .iter()
-                                .all(|v| v.parse::<i64>().is_ok_and(|id| id > 0))
-                        })
-                        .map(|_| Self::WorkspaceIdChanged);
-                }
-                _ => Self::Unknown {
-                    name: name.into(),
-                    data: data.into(),
-                },
-            })
-        })();
-        match parsed {
-            Some(event) if line.contains(">>") || matches!(event, Self::Unknown { .. }) => event,
-            _ => Self::Malformed {
+        let (name, data, framed) = match line.split_once(">>") {
+            Some((name, data)) => (name, data, true),
+            None => (line, "", false),
+        };
+        match Self::known(name, data) {
+            None => Self::Unknown {
+                name: name.into(),
+                data: data.into(),
+            },
+            Some(Some(event)) if framed => event,
+            // One common malformed-payload boundary for known names.
+            Some(_) => Self::Malformed {
                 name: name.into(),
                 data: data.into(),
             },
         }
+    }
+
+    /// `None` for unknown names (forward compatible); `Some(None)` when a
+    /// known name carries an invalid payload.
+    fn known(name: &str, data: &str) -> Option<Option<Self>> {
+        if let Some((_, event)) = NOTIFICATIONS.iter().find(|(known, _)| *known == name) {
+            return Some(Some(event.clone()));
+        }
+        let address = WindowAddress::from_digits;
+        Some(match name {
+            "openwindow" => {
+                let mut fields = data.splitn(4, ',');
+                fields
+                    .next()
+                    .and_then(address)
+                    .and(fields.nth(2))
+                    .map(|_| Self::WindowOpened)
+            }
+            "closewindow" => address(data).map(|_| Self::WindowClosed),
+            "movewindow" => window_moved(data, false),
+            "movewindowv2" => window_moved(data, true),
+            "activewindowv2" => {
+                (data.is_empty() || address(data).is_some()).then_some(Self::ActiveWindowChanged)
+            }
+            "windowtitle" => address(data).map(|_| Self::WindowTitleChanged),
+            "windowtitlev2" => data
+                .split_once(',')
+                .and_then(|(window, _)| address(window))
+                .map(|_| Self::WindowTitleChanged),
+            "changeworkspaceid" => data
+                .split_once(',')
+                .filter(|(old, new)| [old, new].iter().all(|v| positive_id(v).is_some()))
+                .map(|_| Self::WorkspaceIdChanged),
+            _ => return None,
+        })
     }
 
     pub fn invalidates_geometry(&self) -> bool {
@@ -159,6 +142,33 @@ impl CompositorEvent {
     pub fn invalidates_preferences(&self) -> bool {
         matches!(self, Self::ConfigReloaded | Self::Malformed { .. })
     }
+}
+
+fn positive_id(value: &str) -> Option<i64> {
+    value.parse::<i64>().ok().filter(|id| *id > 0)
+}
+
+fn window_moved(data: &str, v2: bool) -> Option<CompositorEvent> {
+    let mut fields = data.splitn(if v2 { 3 } else { 2 }, ',');
+    let address = fields.next().and_then(WindowAddress::from_digits)?;
+    let identity = fields.next().filter(|v| !v.is_empty())?;
+    // v2 appends displayName; a numeric display never replaces identity.
+    let display = if v2 { fields.next()? } else { identity };
+    let id = positive_id(identity);
+    // Numeric identities must be positive and in range; "special:" needs a name.
+    let numeric = identity.parse::<i64>().is_ok() || identity.bytes().all(|b| b.is_ascii_digit());
+    if identity == "special:" || (numeric && id.is_none()) {
+        return None;
+    }
+    Some(CompositorEvent::WindowMoved {
+        address,
+        workspace: WorkspaceRef {
+            id,
+            address: Some(identity.into()),
+            name: display.into(),
+            special: identity.starts_with("special:"),
+        },
+    })
 }
 
 #[cfg(test)]
