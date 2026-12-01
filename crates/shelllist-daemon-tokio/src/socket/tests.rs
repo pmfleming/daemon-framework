@@ -72,6 +72,23 @@ fn decode(value: String) -> Result<Value> {
     Ok(serde_json::from_str(&value)?)
 }
 impl LocalJsonlService for Service {
+    async fn call_encoded(
+        &self,
+        session: &SocketSession,
+        method: &str,
+        params: Value,
+    ) -> Result<super::JsonPayload> {
+        // "encoded-*" methods answer with JSON text, as daemons that encode
+        // off-thread do; everything else takes the value path.
+        let Some(echo) = method.strip_prefix("encoded-") else {
+            return self.call(session, method, params).await.map(Into::into);
+        };
+        // `call` admits and encodes; hand its reply on as text.
+        let text = self.call(session, echo, params).await?.to_string();
+        Ok(super::JsonPayload::Encoded(
+            serde_json::value::RawValue::from_string(text)?,
+        ))
+    }
     async fn call(&self, session: &SocketSession, method: &str, params: Value) -> Result<Value> {
         let admitted = match self
             .boundary
@@ -406,6 +423,60 @@ async fn routes_early_events_release_and_connection_ownership() {
     drop(b);
     server.finish().await;
 }
+#[tokio::test]
+async fn encoded_replies_reach_the_wire_unchanged_and_still_correlate() {
+    let server = Running::start(JsonlSocketConfig::default()).await;
+    let mut client = BufReader::new(UnixStream::connect(&server.path).await.unwrap());
+    let route = client_route("view", 3, RouteKind::Call);
+    let params = json!({"text":"quote \" and 🦀","nested":{"list":[1,2,3]}});
+    send(
+        &mut client,
+        json!({"op":"call","id":"value","method":"echo","params":params,"route":route}),
+    )
+    .await;
+    let by_value = next(&mut client).await;
+    send(
+        &mut client,
+        json!({"op":"call","id":"text","method":"encoded-echo","params":params,"route":route}),
+    )
+    .await;
+    let mut by_text = next(&mut client).await;
+    assert_eq!(by_text["id"], "text");
+    by_text["id"] = json!("value");
+    assert_eq!(
+        by_text, by_value,
+        "both reply paths produce the same envelope"
+    );
+    assert_eq!(by_value["response"]["text"], "quote \" and 🦀");
+    drop(client);
+    server.finish().await;
+}
+
+#[test]
+fn basic_encoded_probe_matches_value_correlation() {
+    use crate::CorrelationPolicy;
+    use serde_json::value::RawValue;
+    for response in [
+        json!({"data":{"subscription":{"id":"s-1"}}}),
+        json!({"data":{"subscription":{"id":"esc\"aped\\id"}}}),
+        json!({"ok":true,"data":{"subscription":{"id":"s-2","other":[1,{"x":null}]},"more":"x"}}),
+        json!({"data":{"subscription":{"id":7}}}),
+        json!({"data":{"subscription":null}}),
+        json!({"data":"not-an-object"}),
+        json!({"data":null}),
+        json!({"ok":false,"error":{"code":"busy"}}),
+        json!([1, 2, 3]),
+        json!("text"),
+    ] {
+        let raw = RawValue::from_string(response.to_string()).unwrap();
+        assert_eq!(
+            BasicCorrelation.encoded_response_id(&raw),
+            BasicCorrelation.response_id(&response),
+            "{response}"
+        );
+    }
+}
+
 #[test]
 fn release_settles_only_absent_ids_beyond_successful_cancels() {
     use crate::jsonl::release_settled;

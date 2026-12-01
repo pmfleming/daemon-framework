@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, value::RawValue};
+use std::borrow::Cow;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -46,6 +48,15 @@ pub trait CorrelationPolicy: Send + Sync + 'static {
         })
     }
 
+    /// Correlation for a reply the daemon already encoded. The default parses
+    /// it once so every policy keeps its exact `response_id` semantics; a
+    /// policy may override this with a cheaper borrowed probe.
+    fn encoded_response_id(&self, response: &RawValue) -> Option<TrackedId> {
+        serde_json::from_str::<Value>(response.get())
+            .ok()
+            .and_then(|value| self.response_id(&value))
+    }
+
     /// Event identity is retained through buffering and terminal cleanup.
     fn event_id(&self, _stream: &str, event: &Value) -> Option<String> {
         event
@@ -62,7 +73,32 @@ pub trait CorrelationPolicy: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BasicCorrelation;
 
-impl CorrelationPolicy for BasicCorrelation {}
+impl CorrelationPolicy for BasicCorrelation {
+    /// Same result as the default `response_id` (no operations, only
+    /// `/data/subscription/id`), without building a value tree.
+    fn encoded_response_id(&self, response: &RawValue) -> Option<TrackedId> {
+        #[derive(Deserialize)]
+        struct Probe<'a> {
+            #[serde(borrow)]
+            data: Option<ProbeData<'a>>,
+        }
+        #[derive(Deserialize)]
+        struct ProbeData<'a> {
+            #[serde(borrow)]
+            subscription: Option<ProbeSubscription<'a>>,
+        }
+        #[derive(Deserialize)]
+        struct ProbeSubscription<'a> {
+            #[serde(borrow)]
+            id: Option<Cow<'a, str>>,
+        }
+        let probe: Probe<'_> = serde_json::from_str(response.get()).ok()?;
+        Some(TrackedId {
+            id: probe.data?.subscription?.id?.into_owned(),
+            kind: TrackedKind::Subscription,
+        })
+    }
+}
 
 pub(crate) enum OutputCommand {
     RequestError {
@@ -75,6 +111,12 @@ pub(crate) enum OutputCommand {
         id: String,
         result: std::result::Result<Value, String>,
         cancelled_request_id: Option<String>,
+        route: Option<ClientRoute>,
+    },
+    /// A successful reply the daemon already encoded; written without re-encoding.
+    EncodedResponse {
+        id: String,
+        response: Box<RawValue>,
         route: Option<ClientRoute>,
     },
     ActiveIds {
@@ -348,6 +390,11 @@ where
             cancelled_request_id,
             route,
         } => return emit_response(writer, state, id, result, cancelled_request_id, route).await,
+        OutputCommand::EncodedResponse {
+            id,
+            response,
+            route,
+        } => return emit_encoded_response(writer, state, id, response, route).await,
         OutputCommand::ActiveIds { owner, reply } => {
             let ids = owner.as_ref().map_or_else(
                 || state.active_ids(),
@@ -419,11 +466,59 @@ where
     Ok(())
 }
 
+/// Same envelope as `addressed_message(response_message(..))`, with the
+/// daemon's encoded reply embedded verbatim.
+#[derive(Serialize)]
+struct EncodedResponseLine<'a> {
+    kind: &'static str,
+    id: &'a str,
+    ok: bool,
+    response: &'a RawValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    route: Option<&'a ClientRoute>,
+}
+
+async fn emit_encoded_response<P, W>(
+    writer: &mut W,
+    state: &mut OutputState<P>,
+    id: String,
+    response: Box<RawValue>,
+    route: Option<ClientRoute>,
+) -> Result<()>
+where
+    P: CorrelationPolicy,
+    W: AsyncWrite + Unpin,
+{
+    let tracked = state.policy.encoded_response_id(&response);
+    let line = EncodedResponseLine {
+        kind: "response",
+        id: &id,
+        ok: true,
+        response: &response,
+        route: route.as_ref(),
+    };
+    let mut bytes = serde_json::to_vec(&line).context("serialize daemon JSON line")?;
+    drop(response);
+    bytes.push(b'\n');
+    let pending = state.activate(tracked, route);
+    write_record(writer, &bytes).await?;
+    for (id, stream, event) in pending {
+        if let Some(message) = state.accept_event(Some(id), stream, event)? {
+            emit_line(writer, &message).await?;
+        }
+    }
+    Ok(())
+}
+
 async fn emit_line<W: AsyncWrite + Unpin>(writer: &mut W, value: &Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(value).context("serialize daemon JSON line")?;
     bytes.push(b'\n');
+    write_record(writer, &bytes).await
+}
+
+async fn write_record<W: AsyncWrite + Unpin>(writer: &mut W, bytes: &[u8]) -> Result<()> {
     writer
-        .write_all(&bytes)
+        .write_all(bytes)
         .await
         .context("write daemon JSON line")?;
     writer.flush().await.context("flush daemon JSON line")

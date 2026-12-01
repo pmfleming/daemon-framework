@@ -8,7 +8,7 @@ use crate::{
     output_actor::{OutputCommand, OutputHandle, spawn_output_actor_with_writer},
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use shelllist_daemon_core::{
     ClientMessage, ClientRequest, DEFAULT_JSONL_REQUEST_BYTES, MAX_JSONL_REQUEST_BYTES,
 };
@@ -44,6 +44,21 @@ pub trait LocalJsonlService: Send + Sync + 'static {
         method: &str,
         params: Value,
     ) -> impl Future<Output = Result<Value>> + Send;
+    /// Override when the daemon already holds its reply as JSON text. The
+    /// socket then writes that text verbatim instead of parsing it into a
+    /// `Value` and encoding it again on the connection's output task.
+    fn call_encoded(
+        &self,
+        session: &SocketSession,
+        method: &str,
+        params: Value,
+    ) -> impl Future<Output = Result<JsonPayload>> + Send {
+        async move {
+            self.call(session, method, params)
+                .await
+                .map(JsonPayload::Value)
+        }
+    }
     fn subscribe(
         &self,
         session: &SocketSession,
@@ -55,6 +70,18 @@ pub trait LocalJsonlService: Send + Sync + 'static {
         id: &str,
     ) -> impl Future<Output = Result<Value>> + Send;
     fn disconnected(&self, session: &SocketSession) -> impl Future<Output = ()> + Send;
+}
+
+/// A reply either as a value tree or as JSON text the daemon already encoded.
+pub enum JsonPayload {
+    Value(Value),
+    Encoded(Box<RawValue>),
+}
+
+impl From<Value> for JsonPayload {
+    fn from(value: Value) -> Self {
+        Self::Value(value)
+    }
 }
 
 #[derive(Clone)]
@@ -367,7 +394,14 @@ async fn execute_request<S: LocalJsonlService>(
         Err(_) => Err(format!("no reply within {}ms", budget.as_millis())),
     };
     let command = match outcome {
-        Ok((value, cancelled)) => response_command(id, Ok(value), cancelled, route),
+        Ok((JsonPayload::Value(value), cancelled)) => {
+            response_command(id, Ok(value), cancelled, route)
+        }
+        Ok((JsonPayload::Encoded(response), _)) => OutputCommand::EncodedResponse {
+            id,
+            response,
+            route,
+        },
         Err(reason) => {
             if control {
                 // Owner loss is the only cleanup that cannot itself fail, so an
@@ -401,17 +435,17 @@ async fn dispatch<S: LocalJsonlService>(
     session: &SocketSession,
     request: ClientRequest,
     route: Option<shelllist_daemon_core::ClientRoute>,
-) -> Result<(Value, Option<String>)> {
+) -> Result<(JsonPayload, Option<String>)> {
     ensure!(!session.is_closed(), "connection closed before dispatch");
     let value = match request {
         ClientRequest::Call { method, params, .. } => {
-            service.call(session, &method, params).await?
+            return Ok((service.call_encoded(session, &method, params).await?, None));
         }
         ClientRequest::Subscribe { streams, .. } => service.subscribe(session, streams).await?,
         ClientRequest::Cancel { request_id, .. } => {
             let response = service.cancel(session, &request_id).await?;
             let cancelled = cancellation_succeeded(&response).then_some(request_id);
-            return Ok((response, cancelled));
+            return Ok((response.into(), cancelled));
         }
         ClientRequest::Release { .. } => {
             let route = route.context("release requires routed dispatch")?;
@@ -429,7 +463,7 @@ async fn dispatch<S: LocalJsonlService>(
         }
         ClientRequest::Shutdown { .. } => json!({}),
     };
-    Ok((value, None))
+    Ok((value.into(), None))
 }
 
 #[cfg(test)]

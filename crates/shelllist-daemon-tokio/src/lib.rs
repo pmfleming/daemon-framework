@@ -14,7 +14,7 @@ mod jsonl;
 mod socket;
 pub use file::{read_bytes_bounded_async, write_bytes_atomic_async};
 pub use forward::{BroadcastEvent, WatchPhase, emit_event_body, forward_broadcast, forward_watch};
-pub use socket::{JsonlListener, JsonlSocketConfig, LocalJsonlService, SocketSession};
+pub use socket::{JsonPayload, JsonlListener, JsonlSocketConfig, LocalJsonlService, SocketSession};
 mod output_actor;
 mod owner;
 pub use owner::{OwnerLossError, OwnerLossMonitor, OwnerLossReceiver};
